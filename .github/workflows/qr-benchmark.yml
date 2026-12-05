@@ -1,0 +1,981 @@
+name: QR transfer benchmark
+on:
+  push:
+    branches:
+      - benchmark/qr-transfer-26db96f
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: bbb93d32df4222b613fd7b28c2aa9c772b904e3d
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run exact QR transfer engine against tracked snapshot
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          mkdir -p qr-benchmark
+          cd qr-benchmark
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund --save-exact fflate@0.8.3 compress-utils@0.12.2 qrcode@1.5.4
+          cat > transfer.mjs <<'QR_TRANSFER_SOURCE'
+          import { zipSync, unzipSync, Zip, ZipDeflate, ZipPassThrough } from 'fflate';
+          import * as gzip from 'compress-utils/gzip';
+          import * as brotli from 'compress-utils/brotli';
+          import * as zstd from 'compress-utils/zstd';
+          import * as xz from 'compress-utils/xz';
+          
+          /**
+           * Stillroom transfer protocol.
+           *
+           * This module deliberately has no DOM dependency. It is shared by the browser
+           * app and the Node test suite.
+           */
+          
+          export const MAX_BYTES = 256 * 1024 * 1024;
+          export const MAX_FILES = 10_000;
+          export const MAX_FRAME_CHARS = 2_000;
+          export const MAX_FRAMES = 1_000_000;
+          export const MIN_CHUNK_SIZE = 64;
+          export const MAX_CHUNK_SIZE = 1_000;
+          
+          /**
+           * QR profiles. `bytes` is the maximum raw ZIP bytes carried by one frame.
+           * `chunkSize` and `errorCorrectionLevel` are aliases used by callers that
+           * prefer more explicit names.
+           */
+          export const PROFILES = Object.freeze({
+            robust: Object.freeze({
+              label: 'Robust',
+              bytes: 350,
+              chunkSize: 350,
+              level: 'Q',
+              errorCorrectionLevel: 'Q',
+              description: 'Larger QR modules. Best for glare and imperfect focus.',
+            }),
+            balanced: Object.freeze({
+              label: 'Balanced',
+              bytes: 650,
+              chunkSize: 650,
+              level: 'M',
+              errorCorrectionLevel: 'M',
+              description: 'A middle ground between frame count and scan tolerance.',
+            }),
+            dense: Object.freeze({
+              label: 'Dense',
+              bytes: 1_000,
+              chunkSize: 1_000,
+              level: 'M',
+              errorCorrectionLevel: 'M',
+              description: 'Fewest frames. Needs a steady, close, well-lit capture.',
+            }),
+          });
+          
+          const FRAME_TYPE = 'QRP1';
+          const SOLID_MAGIC = new Uint8Array([81,82,83,50]);
+          
+          const ID_RE = /^[0-9a-f]{64}$/;
+          const CHUNK_HASH_RE = /^[0-9a-f]{16}$/;
+          const BASE64_RE =
+            /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+          const CONTROL_RE = /[\u0000-\u001f\u007f-\u009f]/;
+          
+          /**
+           * Validate a ZIP entry path.
+           *
+           * Paths use forward slashes and are always relative. Empty paths, backslashes,
+           * drive colons, control characters, empty segments, `.` segments, `..`
+           * segments and special prototype-polluting segments are unsafe.
+           *
+           * @param {unknown} name
+           * @returns {boolean}
+           */
+          export function safePath(name) {
+            if (typeof name !== 'string' || name.length === 0) return false;
+            if (name.includes('\\') || name.includes(':')) return false;
+            if (CONTROL_RE.test(name)) return false;
+            if (name.startsWith('/') || name.endsWith('/')) return false;
+          
+            const segments = name.split('/');
+            for (const segment of segments) {
+              if (
+                segment.length === 0 ||
+                segment === '.' ||
+                segment === '..' ||
+                segment === '__proto__'
+              ) {
+                return false;
+              }
+            }
+            return true;
+          }
+          
+          /**
+           * Lowercase hexadecimal SHA-256 using Web Crypto.
+           *
+           * @param {Uint8Array | ArrayBuffer} bytes
+           * @returns {Promise<string>}
+           */
+          export async function digest(bytes) {
+            const input = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+            const subtle = globalThis.crypto?.subtle;
+            if (!subtle) {
+              throw new Error('Web Crypto is not available in this environment.');
+            }
+            const hash = await subtle.digest('SHA-256', input);
+            return hex(new Uint8Array(hash));
+          }
+          
+          function hex(bytes) {
+            let out = '';
+            for (const byte of bytes) out += byte.toString(16).padStart(2, '0');
+            return out;
+          }
+          
+          function bytesToBase64(bytes) {
+            let binary = '';
+            const step = 0x8000;
+            for (let i = 0; i < bytes.length; i += step) {
+              binary += String.fromCharCode(...bytes.subarray(i, i + step));
+            }
+            return btoa(binary);
+          }
+          
+          function base64ToBytes(value) {
+            const binary = atob(value);
+            const bytes = new Uint8Array(binary.length);
+            for (let i = 0; i < binary.length; i += 1) {
+              bytes[i] = binary.charCodeAt(i);
+            }
+            return bytes;
+          }
+          
+          function decodeBase64Strict(value) {
+            if (
+              typeof value !== 'string' ||
+              value.length === 0 ||
+              value.length % 4 !== 0 ||
+              !BASE64_RE.test(value)
+            ) {
+              throw new Error('Frame data is not valid padded Base64.');
+            }
+          
+            let bytes;
+            try {
+              bytes = base64ToBytes(value);
+            } catch {
+              throw new Error('Frame data is not valid padded Base64.');
+            }
+          
+            // Re-encoding catches non-canonical padding bits and other malformed input.
+            if (bytesToBase64(bytes) !== value) {
+              throw new Error('Frame data is not canonical padded Base64.');
+            }
+            return bytes;
+          }
+          
+          /**
+           * Pack file bytes into a ZIP while preserving relative paths.
+           *
+           * @param {Array<{ name: string, data: Uint8Array }>} files
+           * @returns {Uint8Array}
+           */
+          export function packFiles(files, level = 9) {
+            if (!Array.isArray(files) || files.length === 0) {
+              throw new Error('Select at least one file.');
+            }
+            if (files.length > MAX_FILES) {
+              throw new Error(`Too many files (maximum ${MAX_FILES.toLocaleString('en-US')}).`);
+            }
+          
+            const entries = Object.create(null);
+            const seen = new Set();
+            let total = 0;
+          
+            for (const file of files) {
+              if (!file || typeof file !== 'object') {
+                throw new Error('Each file must include a name and data.');
+              }
+              const { name, data } = file;
+              if (!safePath(name)) {
+                throw new Error(`Unsafe file path: ${JSON.stringify(name)}`);
+              }
+              if (seen.has(name)) {
+                throw new Error(`Duplicate file path: ${JSON.stringify(name)}`);
+              }
+              if (!(data instanceof Uint8Array)) {
+                throw new Error(`File data must be a Uint8Array: ${JSON.stringify(name)}`);
+              }
+          
+              total += data.byteLength;
+              if (total > MAX_BYTES) {
+                throw new Error('The uncompressed selection is larger than 256 MiB.');
+              }
+          
+              seen.add(name);
+              entries[name] = data;
+            }
+          
+            const archive = zipSync(entries, { level });
+            if (archive.byteLength > MAX_BYTES) {
+              throw new Error('The compressed ZIP archive is larger than 256 MiB.');
+            }
+            return archive;
+          }
+          
+          // QRS2: magic, codec byte, uint32 stored ZIP size, compressed ZIP bytes.
+          // Fixed IDs are part of the transfer protocol; never renumber them.
+          const CODECS = [
+            {id:1,method:'Solid GZIP',api:gzip},
+            {id:2,method:'Solid Brotli',api:brotli},
+            {id:3,method:'Solid Zstandard',api:zstd},
+            {id:4,method:'Solid XZ/LZMA2',api:xz},
+          ];
+          const BLOCK_BYTES = 256 * 1024;
+          function joinChunks(chunks,size) {
+            const output=new Uint8Array(size);
+            let offset=0;
+            for(const chunk of chunks){output.set(chunk,offset);offset+=chunk.length;}
+            return output;
+          }
+          function checkedSources(files) {
+            if(!Array.isArray(files)||!files.length||files.length>MAX_FILES)throw new Error('Invalid file count.');
+            let size=0;
+            const seen=new Set();
+            for(const {name,data,file} of files){
+              if(!safePath(name)||seen.has(name))throw new Error('Unsafe or duplicate path: '+name);
+              seen.add(name);
+              if(!(data instanceof Uint8Array)&&!(file instanceof Blob))throw new Error('Missing file bytes: '+name);
+              size+=data instanceof Uint8Array?data.length:file.size;
+              if(size>MAX_BYTES)throw new Error('Selection exceeds 256 MiB.');
+            }
+            return files;
+          }
+          // Read one file block at a time; the stored ZIP is streamed directly into
+          // each solid codec without allocating a second full uncompressed archive.
+          async function streamZip(files,level,onChunk) {
+            let total=0;
+            const zip=new Zip((error,chunk)=>{
+              if(error)throw error;
+              total+=chunk.length;
+              if(total>MAX_BYTES)throw new Error('ZIP stream exceeds 256 MiB.');
+              if(chunk.length)onChunk(chunk);
+            });
+            for(const {name,data,file} of files){
+              const entry=level===0?new ZipPassThrough(name):new ZipDeflate(name,{level});
+              entry.mtime=new Date(2000,0,1);
+              zip.add(entry);
+              const length=data instanceof Uint8Array?data.length:file.size;
+              if(!length)entry.push(new Uint8Array(),true);
+              for(let start=0;start<length;start+=BLOCK_BYTES){
+                const end=Math.min(start+BLOCK_BYTES,length);
+                const chunk=data instanceof Uint8Array?data.subarray(start,end):new Uint8Array(await file.slice(start,end).arrayBuffer());
+                entry.push(chunk,end===length);
+              }
+            }
+            zip.end();
+            return total;
+          }
+          export async function compressTransfer(files,onProgress) {
+            checkedSources(files);
+            let chunks=[],start=performance.now();
+            const baselineSize=await streamZip(files,9,chunk=>chunks.push(chunk));
+            let best=joinChunks(chunks,baselineSize);
+            chunks=[];
+            let method='ZIP level 9';
+            const results=[{method,bytes:best.length,ms:performance.now()-start}];
+            onProgress?.(results);
+            for(const codec of CODECS){
+              let stream;
+              start=performance.now();
+              try{
+                stream=await codec.api.createCompressStream({level:10});
+                let size=0,retain=true;
+                const append=chunk=>{
+                  if(!chunk.length)return;
+                  size+=chunk.length;
+                  if(size+9>MAX_BYTES)throw new Error('Compressed stream exceeds limit.');
+                  if(size+9>=best.length){retain=false;chunks=[];}
+                  if(retain)chunks.push(chunk);
+                };
+                const storedSize=await streamZip(files,0,chunk=>append(stream.write(chunk)));
+                append(stream.finish());
+                const envelopeSize=size+9;
+                // Only assemble a contiguous candidate when it beats the incumbent.
+                if(envelopeSize<best.length){
+                  const envelope=new Uint8Array(envelopeSize);
+                  envelope.set(SOLID_MAGIC);
+                  envelope[4]=codec.id;
+                  new DataView(envelope.buffer).setUint32(5,storedSize,true);
+                  let offset=9;
+                  for(const chunk of chunks){envelope.set(chunk,offset);offset+=chunk.length;}
+                  best=envelope;
+                  method=codec.method;
+                }
+                results.push({method:codec.method,bytes:envelopeSize,ms:performance.now()-start});
+              }catch(error){results.push({method:codec.method,unavailable:true,error:error.message});}
+              finally{stream?.destroy();chunks=[];}
+              onProgress?.(results);
+            }
+            return {archive:best,method,results};
+          }
+          async function unpackTransfer(bytes) {
+            if(!SOLID_MAGIC.every((b,i)=>bytes[i]===b))return bytes;
+            if(bytes.length<10)throw new Error('Invalid solid archive header.');
+            const size=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength).getUint32(5,true);
+            if(size<22||size>MAX_BYTES)throw new Error('Invalid solid archive size.');
+            const codec=CODECS.find(c=>c.id===bytes[4]);
+            if(!codec)throw new Error('Unknown solid compression codec.');
+            const stream=await codec.api.createDecompressStream({maxOutput:size});
+            const output=new Uint8Array(size);
+            let offset=0;
+            const append=chunk=>{
+              if(offset+chunk.length>size)throw new Error('Solid archive exceeds declared size.');
+              output.set(chunk,offset);offset+=chunk.length;
+            };
+            try{
+              for(let i=9;i<bytes.length;i+=BLOCK_BYTES)append(stream.write(bytes.subarray(i,i+BLOCK_BYTES)));
+              append(stream.finish());
+            }finally{stream.destroy();}
+            if(offset!==size)throw new Error('Solid archive size mismatch.');
+            return output;
+          }
+          
+          /**
+           * Split a ZIP archive into QRP1 frame strings.
+           *
+           * @param {Uint8Array} archive
+           * @param {number} chunkSize
+           * @param {(done: number, total: number) => void} [onProgress]
+           * @returns {Promise<{ id: string, frames: string[] }>}
+           */
+          export async function createFrames(archive, chunkSize, onProgress) {
+            if (
+              !Number.isInteger(chunkSize) ||
+              chunkSize < MIN_CHUNK_SIZE ||
+              chunkSize > MAX_CHUNK_SIZE
+            ) {
+              throw new RangeError(
+                `Chunk size must be an integer from ${MIN_CHUNK_SIZE} to ${MAX_CHUNK_SIZE} bytes.`,
+              );
+            }
+            if (!(archive instanceof Uint8Array)) {
+              throw new Error('The archive must be a Uint8Array.');
+            }
+            if (archive.byteLength === 0) {
+              throw new Error('The archive is empty.');
+            }
+            if (archive.byteLength > MAX_BYTES) {
+              throw new Error('The archive is larger than 256 MiB.');
+            }
+          
+            const size = archive.byteLength;
+            const count = Math.ceil(size / chunkSize);
+            if (count > MAX_FRAMES) {
+              throw new Error(`Too many frames (maximum ${MAX_FRAMES.toLocaleString('en-US')}).`);
+            }
+          
+            const id = await digest(archive);
+            const frames = [];
+          
+            for (let index = 0; index < count; index += 1) {
+              const start = index * chunkSize;
+              const chunk = archive.subarray(start, Math.min(start + chunkSize, size));
+              const h = (await digest(chunk)).slice(0, 16);
+              const text = JSON.stringify({
+                t: SOLID_MAGIC.every((b,i)=>archive[i]===b) ? 'QRP2' : FRAME_TYPE,
+                id,
+                i: index,
+                n: count,
+                s: size,
+                h,
+                d: bytesToBase64(chunk),
+              });
+          
+              if (text.length > MAX_FRAME_CHARS) {
+                throw new Error(`Frame ${index + 1} exceeds the ${MAX_FRAME_CHARS}-character limit.`);
+              }
+          
+              frames.push(text);
+              onProgress?.(index + 1, count);
+            }
+          
+            return { id, frames };
+          }
+          
+          /**
+           * Parse and validate one QRP1 frame.
+           *
+           * @param {string} text
+           * @returns {{ t: string, id: string, i: number, n: number, s: number, h: string, d: string, data: Uint8Array }}
+           */
+          export function parseFrame(text) {
+            if (typeof text !== 'string') {
+              throw new Error('A frame must be text.');
+            }
+            if (text.length === 0) {
+              throw new Error('The frame is empty.');
+            }
+            if (text.length > MAX_FRAME_CHARS) {
+              throw new Error(`The frame is longer than ${MAX_FRAME_CHARS} characters.`);
+            }
+          
+            let frame;
+            try {
+              frame = JSON.parse(text);
+            } catch {
+              throw new Error('The frame is not valid JSON.');
+            }
+          
+            if (!frame || typeof frame !== 'object' || Array.isArray(frame)) {
+              throw new Error('The frame must be a JSON object.');
+            }
+            if (frame.t !== FRAME_TYPE && frame.t !== 'QRP2') {
+              throw new Error('The frame has an unknown protocol type.');
+            }
+            if (
+              typeof frame.id !== 'string' ||
+              frame.id.length !== 64 ||
+              !ID_RE.test(frame.id)
+            ) {
+              throw new Error('The frame has an invalid transfer ID.');
+            }
+            if (!Number.isInteger(frame.i) || frame.i < 0) {
+              throw new Error('The frame has an invalid index.');
+            }
+            if (
+              !Number.isInteger(frame.n) ||
+              frame.n < 1 ||
+              frame.n > MAX_FRAMES
+            ) {
+              throw new Error('The frame has an invalid frame count.');
+            }
+            if (
+              !Number.isInteger(frame.s) ||
+              frame.s < 1 ||
+              frame.s > MAX_BYTES ||
+              frame.s < frame.n
+            ) {
+              throw new Error('The frame has an invalid archive size.');
+            }
+            if (frame.i >= frame.n) {
+              throw new Error('The frame index is outside the declared frame count.');
+            }
+            if (
+              typeof frame.h !== 'string' ||
+              frame.h.length !== 16 ||
+              !CHUNK_HASH_RE.test(frame.h)
+            ) {
+              throw new Error('The frame has an invalid chunk checksum.');
+            }
+          
+            const data = decodeBase64Strict(frame.d);
+            if (data.byteLength === 0) {
+              throw new Error('The frame carries an empty chunk.');
+            }
+            if (data.byteLength > MAX_CHUNK_SIZE) {
+              throw new Error(`The frame chunk is larger than ${MAX_CHUNK_SIZE} bytes.`);
+            }
+            if (data.byteLength > frame.s) {
+              throw new Error('The frame chunk is larger than the declared archive size.');
+            }
+          
+            return {
+              t: frame.t,
+              id: frame.id,
+              i: frame.i,
+              n: frame.n,
+              s: frame.s,
+              h: frame.h,
+              d: frame.d,
+              data,
+            };
+          }
+          
+          function readZipU16(view, offset) {
+            if (offset < 0 || offset + 2 > view.byteLength) {
+              throw new Error('Malformed ZIP archive.');
+            }
+            return view.getUint16(offset, true);
+          }
+          
+          function readZipU32(view, offset) {
+            if (offset < 0 || offset + 4 > view.byteLength) {
+              throw new Error('Malformed ZIP archive.');
+            }
+            return view.getUint32(offset, true);
+          }
+          
+          function equalBytes(a, b) {
+            if (a.length !== b.length) return false;
+            for (let i = 0; i < a.length; i += 1) {
+              if (a[i] !== b[i]) return false;
+            }
+            return true;
+          }
+          
+          /**
+           * Read the central directory before decompressing anything. This lets us
+           * enforce entry count and declared uncompressed sizes before a potentially
+           * hostile archive gets expanded.
+           *
+           * @param {Uint8Array} archive
+           */
+          function inspectZip(archive) {
+            if (archive.byteLength < 22) {
+              throw new Error('The archive is not a valid ZIP file.');
+            }
+          
+            const view = new DataView(
+              archive.buffer,
+              archive.byteOffset,
+              archive.byteLength,
+            );
+          
+            let eocd = -1;
+            const lastStart = archive.byteLength - 22;
+            const firstStart = Math.max(0, archive.byteLength - 22 - 0xffff);
+          
+            for (let offset = lastStart; offset >= firstStart; offset -= 1) {
+              if (readZipU32(view, offset) === 0x06054b50) {
+                const commentLength = readZipU16(view, offset + 20);
+                if (offset + 22 + commentLength === archive.byteLength) {
+                  eocd = offset;
+                  break;
+                }
+              }
+            }
+          
+            if (eocd < 0) {
+              throw new Error('The archive is not a valid ZIP file.');
+            }
+          
+            const diskNumber = readZipU16(view, eocd + 4);
+            const directoryDisk = readZipU16(view, eocd + 6);
+            const diskEntries = readZipU16(view, eocd + 8);
+            const totalEntries = readZipU16(view, eocd + 10);
+            const directorySize = readZipU32(view, eocd + 12);
+            const directoryOffset = readZipU32(view, eocd + 16);
+          
+            if (diskNumber !== 0 || directoryDisk !== 0 || diskEntries !== totalEntries) {
+              throw new Error('Multi-disk ZIP archives are not supported.');
+            }
+            if (
+              totalEntries === 0xffff ||
+              directorySize === 0xffffffff ||
+              directoryOffset === 0xffffffff
+            ) {
+              throw new Error('ZIP64 archives are not supported.');
+            }
+            if (totalEntries === 0) {
+              throw new Error('The ZIP archive contains no files.');
+            }
+            if (totalEntries > MAX_FILES) {
+              throw new Error(`The ZIP archive contains more than ${MAX_FILES.toLocaleString('en-US')} files.`);
+            }
+          
+            const directoryEnd = directoryOffset + directorySize;
+            if (directoryEnd > eocd || directoryEnd > archive.byteLength) {
+              throw new Error('Malformed ZIP central directory.');
+            }
+          
+            const decoder = new TextDecoder('utf-8', { fatal: true });
+            const declarations = [];
+            const names = new Set();
+            let cursor = directoryOffset;
+            let declaredTotal = 0;
+          
+            for (let index = 0; index < totalEntries; index += 1) {
+              if (cursor + 46 > directoryEnd) {
+                throw new Error('Malformed ZIP central directory.');
+              }
+              if (readZipU32(view, cursor) !== 0x02014b50) {
+                throw new Error('Malformed ZIP central directory.');
+              }
+          
+              const flags = readZipU16(view, cursor + 8);
+              const compressedSize = readZipU32(view, cursor + 20);
+              const uncompressedSize = readZipU32(view, cursor + 24);
+              const nameLength = readZipU16(view, cursor + 28);
+              const extraLength = readZipU16(view, cursor + 30);
+              const commentLength = readZipU16(view, cursor + 32);
+              const localOffset = readZipU32(view, cursor + 42);
+          
+              if ((flags & 0x0001) !== 0) {
+                throw new Error('Encrypted ZIP entries are not supported.');
+              }
+              if (
+                compressedSize === 0xffffffff ||
+                uncompressedSize === 0xffffffff
+              ) {
+                throw new Error('ZIP64 archives are not supported.');
+              }
+          
+              const nameStart = cursor + 46;
+              const nameEnd = nameStart + nameLength;
+              const next = nameEnd + extraLength + commentLength;
+              if (nameLength === 0 || next > directoryEnd) {
+                throw new Error('Malformed ZIP central directory.');
+              }
+          
+              let name;
+              try {
+                name = decoder.decode(archive.subarray(nameStart, nameEnd));
+              } catch {
+                throw new Error('A ZIP entry has a name that is not valid UTF-8.');
+              }
+          
+              if (!safePath(name)) {
+                throw new Error(`Unsafe path in ZIP archive: ${JSON.stringify(name)}`);
+              }
+              if (names.has(name)) {
+                throw new Error(`Duplicate path in ZIP archive: ${JSON.stringify(name)}`);
+              }
+              names.add(name);
+          
+              if (uncompressedSize > MAX_BYTES) {
+                throw new Error(`ZIP entry is larger than 256 MiB: ${JSON.stringify(name)}`);
+              }
+              declaredTotal += uncompressedSize;
+              if (declaredTotal > MAX_BYTES) {
+                throw new Error('The ZIP archive expands to more than 256 MiB.');
+              }
+          
+              if (localOffset + 30 > archive.byteLength) {
+                throw new Error('Malformed ZIP local header.');
+              }
+              if (readZipU32(view, localOffset) !== 0x04034b50) {
+                throw new Error('Malformed ZIP local header.');
+              }
+              const localNameLength = readZipU16(view, localOffset + 26);
+              const localExtraLength = readZipU16(view, localOffset + 28);
+              const localNameEnd = localOffset + 30 + localNameLength;
+              if (localNameEnd + localExtraLength > archive.byteLength) {
+                throw new Error('Malformed ZIP local header.');
+              }
+              if (
+                !equalBytes(
+                  archive.subarray(localOffset + 30, localNameEnd),
+                  archive.subarray(nameStart, nameEnd),
+                )
+              ) {
+                throw new Error('ZIP entry names do not match their local headers.');
+              }
+          
+              declarations.push({ name, size: uncompressedSize });
+              cursor = next;
+            }
+          
+            return declarations;
+          }
+          
+          /**
+           * Safely unpack an archive after verifying its central directory.
+           *
+           * @param {Uint8Array} archive
+           * @returns {Array<{ name: string, data: Uint8Array }>}
+           */
+          function extractArchive(archive) {
+            const declarations = inspectZip(archive);
+          
+            let unpacked;
+            try {
+              unpacked = unzipSync(archive);
+            } catch {
+              throw new Error('The ZIP archive could not be decompressed.');
+            }
+          
+            const entries = [];
+            let total = 0;
+          
+            for (const declaration of declarations) {
+              if (!Object.prototype.hasOwnProperty.call(unpacked, declaration.name)) {
+                throw new Error(`Missing ZIP entry: ${JSON.stringify(declaration.name)}`);
+              }
+              const data = unpacked[declaration.name];
+              if (!(data instanceof Uint8Array)) {
+                throw new Error(`Invalid ZIP entry: ${JSON.stringify(declaration.name)}`);
+              }
+              if (data.byteLength !== declaration.size) {
+                throw new Error(`ZIP entry size mismatch: ${JSON.stringify(declaration.name)}`);
+              }
+              total += data.byteLength;
+              if (total > MAX_BYTES) {
+                throw new Error('The ZIP archive expands to more than 256 MiB.');
+              }
+              entries.push({ name: declaration.name, data });
+            }
+          
+            if (entries.length !== declarations.length || entries.length === 0) {
+              throw new Error('The ZIP archive contains no usable files.');
+            }
+            return entries;
+          }
+          
+          /**
+           * Tracks one QRP1 transfer.
+           *
+           * `add()` never throws for peer input. It returns a result object with a
+           * `status` of `accepted`, `duplicate`, `rejected`, `foreign` or `conflict`.
+           * Rejected input never changes progress.
+           */
+          export class Receiver {
+            constructor() {
+              this.generation = 0;
+              this.clear();
+            }
+          
+            clear() {
+              this.generation += 1;
+              /** @type {string | null} */
+              this.id = null;
+              /** @type {number | null} */
+              this.n = null;
+              this.protocol = null;
+              /** @type {number | null} */
+              this.s = null;
+              this.bytes = 0;
+              this.firstMissing = 0;
+              /** @type {Map<number, { h: string, d: string, data: Uint8Array, text: string }>} */
+              this.chunks = new Map();
+              /** @type {Map<number, string>} */
+              this.texts = new Map();
+            }
+          
+            get received() {
+              return this.chunks.size;
+            }
+          
+            get complete() {
+              return (
+                this.id !== null &&
+                this.n !== null &&
+                this.s !== null &&
+                this.chunks.size === this.n &&
+                this.bytes === this.s
+              );
+            }
+          
+            /**
+             * Add one scanned frame. The chunk checksum is verified before any progress
+             * is recorded.
+             *
+             * @param {string} text
+             * @returns {Promise<{ status: 'accepted' | 'duplicate' | 'rejected' | 'foreign' | 'conflict', accepted: boolean, reason?: string, frame?: object, duplicate?: boolean, received: number, total: number, complete: boolean }>}
+             */
+            async add(text) {
+              let frame;
+              try {
+                frame = parseFrame(text);
+              } catch (error) {
+                return this.result('rejected', false, error.message);
+              }
+          
+              const generation = this.generation;
+              const chunkHash = await digest(frame.data)
+                .then((value) => value.slice(0, 16))
+                .catch(() => null);
+              if (generation !== this.generation) {
+                return this.result(
+                  'rejected',
+                  false,
+                  'The transfer was cleared while this frame was being verified.',
+                );
+              }
+              if (chunkHash === null) {
+                return this.result(
+                  'rejected',
+                  false,
+                  'The frame checksum could not be verified in this browser.',
+                  frame,
+                );
+              }
+              if (chunkHash !== frame.h) {
+                return this.result(
+                  'rejected',
+                  false,
+                  'The frame failed its chunk checksum.',
+                  frame,
+                );
+              }
+          
+              if (this.id === null) {
+                this.id = frame.id;
+                this.protocol = frame.t;
+                this.n = frame.n;
+                this.s = frame.s;
+              } else if (frame.id !== this.id) {
+                return this.result(
+                  'foreign',
+                  false,
+                  'This frame belongs to a different transfer. Clear the current transfer first.',
+                  frame,
+                );
+              } else if (frame.n !== this.n || frame.s !== this.s || frame.t !== this.protocol) {
+                return this.result(
+                  'rejected',
+                  false,
+                  'The frame metadata conflicts with the active transfer.',
+                  frame,
+                );
+              }
+          
+              const existing = this.chunks.get(frame.i);
+              if (existing) {
+                if (existing.h === frame.h && existing.d === frame.d) {
+                  return {
+                    ...this.result('duplicate', false, 'This frame was already received.', frame),
+                    duplicate: true,
+                  };
+                }
+                return this.result(
+                  'conflict',
+                  false,
+                  `Frame ${frame.i + 1} conflicts with a frame that was already received.`,
+                  frame,
+                );
+              }
+          
+              const nextBytes = this.bytes + frame.data.byteLength;
+              if (nextBytes > frame.s) {
+                return this.result(
+                  'rejected',
+                  false,
+                  'The received chunks exceed the declared archive size.',
+                  frame,
+                );
+              }
+          
+              this.chunks.set(frame.i, {
+                h: frame.h,
+                d: frame.d,
+                data: frame.data,
+                text,
+              });
+              this.texts.set(frame.i, text);
+              this.bytes = nextBytes;
+              while (this.chunks.has(this.firstMissing)) this.firstMissing += 1;
+          
+              return this.result('accepted', true, undefined, frame);
+            }
+          
+            result(status, accepted, reason, frame) {
+              const result = {
+                status,
+                accepted,
+                received: this.received,
+                total: this.n ?? 0,
+                complete: this.complete,
+              };
+              if (reason !== undefined) result.reason = reason;
+              if (frame !== undefined) result.frame = frame;
+              return result;
+            }
+          
+            /**
+             * Missing frame indices as human-facing one-based numbers.
+             *
+             * @returns {number[]}
+             */
+            missing(limit = this.n ?? 0) {
+              if (this.id === null || this.n === null) return [];
+              const missing = [];
+              for (let index = this.firstMissing; index < this.n && missing.length < limit; index += 1) {
+                if (!this.chunks.has(index)) missing.push(index + 1);
+              }
+              return missing;
+            }
+          
+            /**
+             * Verify the complete archive and safely unpack it.
+             *
+             * @returns {Promise<{ archive: Uint8Array, entries: Array<{ name: string, data: Uint8Array }> }>}
+             */
+            assemble() {
+              if (!this.complete) {
+                const missing = this.missing(20);
+                let detail = '';
+                if (missing.length > 0) {
+                  const shown = missing.slice(0, 20).join(', ');
+                  const extraCount = (this.n ?? 0) - this.received - missing.length;
+                  const extra = extraCount > 0 ? ` and ${extraCount} more` : '';
+                  detail = ` Missing frame${missing.length === 1 ? '' : 's'}: ${shown}${extra}.`;
+                }
+                throw new Error(`The transfer is not complete.${detail}`);
+              }
+          
+              const archive = new Uint8Array(this.s);
+              let offset = 0;
+              for (let index = 0; index < this.n; index += 1) {
+                const chunk = this.chunks.get(index).data;
+                archive.set(chunk, offset);
+                offset += chunk.byteLength;
+              }
+          
+              if (offset !== this.s) {
+                throw new Error('The received chunks do not add up to the declared archive size.');
+              }
+          
+              return archive;
+            }
+          
+            async restore() {
+              return restoreArchive(this.assemble(),this.id,this.protocol);
+            }
+          }
+          
+          // The browser calls this in a worker; the Node API retains Receiver.restore().
+          export async function restoreArchive(archive,id,protocol) {
+            if(!(archive instanceof Uint8Array)||archive.length>MAX_BYTES)throw new Error('Invalid archive size.');
+            const archiveId=await digest(archive);
+            if(archiveId!==id)throw new Error('The assembled archive failed its SHA-256 integrity check.');
+            if((protocol==='QRP2')!==SOLID_MAGIC.every((b,i)=>archive[i]===b))throw new Error('Transfer protocol does not match archive format.');
+            const zip=await unpackTransfer(archive);
+            const entries=extractArchive(zip);
+            return {archive:zip===archive?archive:packFiles(entries,9),entries};
+          }
+          
+          QR_TRANSFER_SOURCE
+          cat > benchmark.mjs <<'QR_BENCHMARK_SOURCE'
+          import { execFileSync } from 'node:child_process';
+          import { readFile } from 'node:fs/promises';
+          import { join } from 'node:path';
+          import assert from 'node:assert/strict';
+          import QRCode from 'qrcode';
+          import { compressTransfer, createFrames, Receiver, PROFILES, digest } from './transfer.mjs';
+          const root=process.env.GITHUB_WORKSPACE;
+          const commit=execFileSync('git',['rev-parse','HEAD'],{cwd:root,encoding:'utf8'}).trim();
+          const paths=execFileSync('git',['ls-files','-z'],{cwd:root,encoding:'utf8'}).split('\0').filter(Boolean).sort((a,b)=>a.localeCompare(b));
+          assert.deepEqual(paths,['docs/IMPLEMENTATION_RUNBOOK.md','docs/VOCAB_ATLAS_PLAN.md']);
+          const files=await Promise.all(paths.map(async path=>({name:'vocab-atlas/'+path,data:new Uint8Array(await readFile(join(root,path)))})));
+          const originalBytes=files.reduce((sum,f)=>sum+f.data.length,0);
+          const started=performance.now();
+          const result=await compressTransfer(files);
+          const compressionMs=performance.now()-started;
+          console.log('BENCHMARK_COMPRESSION '+JSON.stringify({commit,files:files.length,originalBytes,selectedBytes:originalBytes,excludedBytes:0,method:result.method,payloadBytes:result.archive.length,compressionMs,results:result.results}));
+          assert.equal(result.results.length,5);
+          assert.ok(result.results.every(x=>!x.unavailable));
+          for(const [profile,p] of Object.entries(PROFILES)){
+           const {id,frames}=await createFrames(result.archive,p.bytes);
+           const versions=frames.map(frame=>QRCode.create(frame,{errorCorrectionLevel:p.level}).version);
+           const receiver=new Receiver();
+           for(const frame of frames.slice().reverse()) assert.equal((await receiver.add(frame)).status,'accepted');
+           const restored=await receiver.restore();
+           assert.equal(restored.entries.length,files.length);
+           for(const entry of restored.entries){
+            const original=files.find(f=>f.name===entry.name);
+            assert.ok(original);
+            assert.equal(await digest(original.data),await digest(entry.data));
+           }
+           console.log('BENCHMARK_PROFILE '+JSON.stringify({profile,chunkBytes:p.bytes,frames:frames.length,minQRVersion:Math.min(...versions),maxQRVersion:Math.max(...versions),outputZipBytes:restored.archive.length,verified:true,seconds1x1:frames.length,seconds1x2:Math.ceil(frames.length/2),seconds2x2:Math.ceil(frames.length/4)}));
+          }
+          
+          QR_BENCHMARK_SOURCE
+          node benchmark.mjs
