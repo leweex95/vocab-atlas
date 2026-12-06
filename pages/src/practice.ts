@@ -1,15 +1,18 @@
 import type { AssessmentResult, AtlasApi, PracticeSession } from "./api";
 import type { LanguagePack } from "./types";
-import { renderLocalPractice, type BrowserRecognition, type RecognitionConstructor } from "./localPractice";
+import { detectedWords, prepareWordDetection, renderLocalPractice, type BrowserRecognition, type RecognitionConstructor } from "./localPractice";
+
+import { installPracticeShortcuts, nextQuestionButton, showNext, type PracticeUpdate } from "./experience";
+import { speakText } from "./speech";
 
 export function canSubmitTranscript(transcript: string, session: PracticeSession | undefined, consent: boolean): boolean {
   return Boolean(session && consent && transcript.trim());
 }
 
-export function renderPractice(container: HTMLElement, api: AtlasApi, languageId: string, locale: string, onComplete: () => Promise<void>, pack?: LanguagePack): void {
+export function renderPractice(container: HTMLElement, api: AtlasApi, languageId: string, locale: string, onComplete: (update: PracticeUpdate) => Promise<void>, pack?: LanguagePack, onDetected: (update: PracticeUpdate) => void = () => {}): void {
   if (!api.configured) {
     if (pack) {
-      renderLocalPractice(container, pack);
+      renderLocalPractice(container, pack, onDetected);
       return;
     }
     const message = document.createElement("p");
@@ -33,6 +36,12 @@ export function renderPractice(container: HTMLElement, api: AtlasApi, languageId
   let browserRecognition: BrowserRecognition | undefined;
   let browserActive = false;
   let transcribing = false;
+  let busy = false;
+  let completed = false;
+  let closed = false;
+  let browserDiscarded = false;
+  if (pack) prepareWordDetection(pack.entries, locale);
+  const detected = () => pack ? detectedWords(transcript.value, pack.entries, locale).map(entry => entry.id) : [];
   const browser = window as Window & { SpeechRecognition?: RecognitionConstructor; webkitSpeechRecognition?: RecognitionConstructor };
   const Recognition = browser.SpeechRecognition ?? browser.webkitSpeechRecognition;
 
@@ -97,7 +106,7 @@ export function renderPractice(container: HTMLElement, api: AtlasApi, languageId
   const record = document.createElement("button");
   record.type = "button";
   record.className = "voice-button";
-  record.textContent = "Record";
+  record.textContent = "Record · Space";
   const cancel = document.createElement("button");
   cancel.type = "button";
   cancel.className = "voice-button";
@@ -116,7 +125,9 @@ export function renderPractice(container: HTMLElement, api: AtlasApi, languageId
   const results = document.createElement("div");
   results.className = "practice-results";
 
-  container.append(questionConsent, start, prompt, speakPrompt, modeGroup, status, consent, audioConsent, transcriptLabel, recordActions, submit, results);
+  const next = nextQuestionButton();
+  container.append(questionConsent, start, prompt, speakPrompt, modeGroup, status, consent, audioConsent, transcriptLabel, recordActions, submit, results, next);
+  installPracticeShortcuts(container, record, next);
   audioConsent.hidden = true;
   recordActions.hidden = true;
   transcript.disabled = true;
@@ -133,17 +144,31 @@ export function renderPractice(container: HTMLElement, api: AtlasApi, languageId
   const updateSubmit = (): void => {
     const mode = selectedMode();
     const recordingActive = browserActive || recording?.state === "recording";
-    submit.disabled = !canSubmitTranscript(transcript.value, session, consentInput.checked) || (mode === "speech" && !originalTranscript) || Boolean(recordingActive) || transcribing;
-    speakPrompt.disabled = !session || !("speechSynthesis" in window) || Boolean(recordingActive);
-    record.disabled = !session || transcribing || (mode === "browser_speech" ? !Recognition : !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined");
-    start.disabled = Boolean(recordingActive) || transcribing;
+    submit.disabled = closed || busy || completed || !canSubmitTranscript(transcript.value, session, consentInput.checked) || (mode === "speech" && !originalTranscript) || Boolean(recordingActive) || transcribing;
+    speakPrompt.disabled = closed || busy || !session || !("speechSynthesis" in window) || Boolean(recordingActive);
+    record.disabled = closed || busy || completed || !session || transcribing || (mode === "browser_speech" ? !Recognition : !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined");
+    start.disabled = busy || Boolean(recordingActive) || transcribing;
+    modeGroup.disabled = busy || completed || Boolean(recordingActive) || transcribing;
+    transcript.readOnly = busy || completed;
   };
 
   start.onclick = async () => {
-    start.disabled = true;
+    if (busy || closed) return;
+    busy = true;
+    updateSubmit();
     status.textContent = "Preparing a private session...";
     try {
-      session = await api.createSession(languageId, undefined, questionConsentInput.checked);
+      const created = await api.createSession(languageId, undefined, questionConsentInput.checked);
+      if (closed) return;
+      session = created;
+      completed = false;
+      start.hidden = true;
+      showNext(next, false);
+      onDetected({ detected: [] });
+      if (audioUrl) URL.revokeObjectURL(audioUrl);
+      audioUrl = undefined;
+      replay.removeAttribute("src");
+      replay.hidden = true;
       idempotencyKey = undefined;
       speechProof = null;
       originalTranscript = "";
@@ -158,13 +183,16 @@ export function renderPractice(container: HTMLElement, api: AtlasApi, languageId
       updateSubmit();
     } catch (error) {
       status.textContent = error instanceof Error ? error.message : "Could not start a session.";
+      if (completed) showNext(next, true);
     } finally {
-      start.disabled = false;
+      busy = false;
+      updateSubmit();
     }
   };
+  next.onclick = () => { if (!next.disabled) { showNext(next, false); start.click(); } };
 
   modeGroup.addEventListener("change", () => {
-    if (browserActive) browserRecognition?.abort();
+    if (browserActive) { browserDiscarded = true; browserRecognition?.abort(); }
     if (recording?.state === "recording") { discardRecording = true; transcribing = true; recording.stop(); }
     const mode = selectedMode();
     recordActions.hidden = mode === "text";
@@ -183,44 +211,47 @@ export function renderPractice(container: HTMLElement, api: AtlasApi, languageId
   consentInput.addEventListener("change", updateSubmit);
   speakPrompt.onclick = () => {
     if (!session || !("speechSynthesis" in window)) return;
-    window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(session.prompt);
-    utterance.lang = locale;
-    window.speechSynthesis.speak(utterance);
+    if (!speakText(session.prompt, locale)) status.textContent = "No matching voice is available; check Settings.";
   };
   audioConsentInput.addEventListener("change", () => {
     if (audioConsentInput.checked) return;
-    if (browserActive) browserRecognition?.abort();
+    if (browserActive) { browserDiscarded = true; browserRecognition?.abort(); }
     if (recording?.state === "recording") { discardRecording = true; transcribing = true; recording.stop(); }
     updateSubmit();
   });
 
   record.onclick = async () => {
+    if (closed || busy || completed) return;
+    if ("speechSynthesis" in window) speechSynthesis.cancel();
     if (selectedMode() === "browser_speech") {
       if (browserActive) { browserRecognition?.stop(); return; }
       if (!audioConsentInput.checked || !Recognition) { status.textContent = "Confirm browser speech processing consent before speaking."; return; }
+      browserDiscarded = false;
       browserRecognition = new Recognition();
       browserRecognition.lang = locale;
       browserRecognition.continuous = true;
       browserRecognition.interimResults = false;
       browserRecognition.onresult = (event) => {
+        if (closed || browserDiscarded) return;
         for (let index = event.resultIndex; index < event.results.length; index += 1) {
           transcript.value += `${transcript.value ? " " : ""}${event.results[index][0].transcript.trim()}`;
         }
         updateSubmit();
       };
-      browserRecognition.onerror = (event) => { status.textContent = `Browser speech failed: ${event.error}. You can type instead.`; };
+      browserRecognition.onerror = (event) => { browserDiscarded = true; status.textContent = `Browser speech failed: ${event.error}. You can type instead.`; };
       browserRecognition.onend = () => {
         browserActive = false;
-        record.textContent = "Record";
+        record.textContent = "Record · Space";
         cancel.disabled = true;
-        if (status.textContent === "Listening...") status.textContent = "Review the transcript; it will be assessed as text.";
+        if (closed) return;
+        if (!browserDiscarded) onDetected({ detected: detected() });
+        if (status.textContent === "Listening...") status.textContent = "Words highlighted. Confirm the transcript for assessment.";
         updateSubmit();
       };
       try {
         browserRecognition.start();
         browserActive = true;
-        record.textContent = "Stop recording";
+        record.textContent = "Stop recording · Space";
         cancel.disabled = false;
         status.textContent = "Listening...";
         updateSubmit();
@@ -239,7 +270,11 @@ export function renderPractice(container: HTMLElement, api: AtlasApi, languageId
       return;
     }
     try {
+      transcribing = true;
+      updateSubmit();
       mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (closed || !audioConsentInput.checked) { mediaStream.getTracks().forEach(track => track.stop()); transcribing = false; updateSubmit(); return; }
+      transcribing = false;
       chunks = [];
       discardRecording = false;
       recording = new MediaRecorder(mediaStream);
@@ -250,9 +285,9 @@ export function renderPractice(container: HTMLElement, api: AtlasApi, languageId
         mediaStream?.getTracks().forEach((track) => track.stop());
         mediaStream = undefined;
         record.disabled = false;
-        record.textContent = "Record";
+        record.textContent = "Record · Space";
         cancel.disabled = true;
-        if (discardRecording) {
+        if (discardRecording || closed) {
           chunks = [];
           transcribing = false;
           status.textContent = "Recording discarded.";
@@ -276,9 +311,11 @@ export function renderPractice(container: HTMLElement, api: AtlasApi, languageId
         replay.hidden = false;
         try {
           const result = await api.transcribe(languageId, session!.session_id, audio, locale);
+          if (closed) return;
           originalTranscript = result.transcript;
           speechProof = result.speech_proof;
           transcript.value = result.transcript;
+          onDetected({ detected: detected() });
           status.textContent = "Review and edit the transcript before assessment.";
           updateSubmit();
         } catch (error) {
@@ -286,23 +323,26 @@ export function renderPractice(container: HTMLElement, api: AtlasApi, languageId
         } finally { transcribing = false; updateSubmit(); }
       };
       recording.start();
-      record.textContent = "Stop recording";
+      record.textContent = "Stop recording · Space";
       cancel.disabled = false;
       status.textContent = "Recording. Maximum length: 120 seconds.";
       updateSubmit();
       recordTimer = window.setTimeout(() => { if (recording?.state === "recording") recording.stop(); }, 120_000);
     } catch (error) {
+      transcribing = false;
+      mediaStream?.getTracks().forEach(track => track.stop());
+      updateSubmit();
       status.textContent = error instanceof Error ? error.message : "Microphone access is unavailable.";
     }
   };
 
   cancel.onclick = () => {
-    if (browserActive) browserRecognition?.abort();
+    if (browserActive) { browserDiscarded = true; browserRecognition?.abort(); }
     if (recording?.state === "recording") {
       discardRecording = true;
       transcribing = true;
       recording.stop();
-      record.textContent = "Record";
+      record.textContent = "Record · Space";
     }
     if (audioUrl) URL.revokeObjectURL(audioUrl);
     audioUrl = undefined;
@@ -311,8 +351,11 @@ export function renderPractice(container: HTMLElement, api: AtlasApi, languageId
   };
 
   submit.onclick = async () => {
-    if (!session || !canSubmitTranscript(transcript.value, session, consentInput.checked)) return;
-    submit.disabled = true;
+    if (submit.disabled || closed || busy || completed || !session || !canSubmitTranscript(transcript.value, session, consentInput.checked)) return;
+    busy = true;
+    updateSubmit();
+    const matched = detected();
+    onDetected({ detected: matched });
     status.textContent = "Assessing confirmed transcript...";
     idempotencyKey ??= crypto.randomUUID();
     try {
@@ -324,18 +367,25 @@ export function renderPractice(container: HTMLElement, api: AtlasApi, languageId
         confirmed: true as const,
       };
       const result = await api.assess(languageId, session.session_id, body, idempotencyKey);
+      if (closed) return;
+      completed = true;
       displayResults(results, result);
-      status.textContent = "Assessment complete.";
-      await onComplete();
+      await onComplete({ detected: matched, assessed: result.observations.filter(o => o.outcome === "correct").map(o => o.entry_id) });
+      if (closed) return;
+      status.textContent = "Assessment complete. Map updated.";
+      showNext(next, true);
     } catch (error) {
       status.textContent = error instanceof Error ? error.message : "Assessment failed.";
     } finally {
+      busy = false;
       updateSubmit();
     }
   };
 
   container.addEventListener("panelclose", () => {
+    closed = true;
     discardRecording = true;
+    browserDiscarded = true;
     browserRecognition?.abort();
     if (recording?.state === "recording") recording.stop();
     mediaStream?.getTracks().forEach((track) => track.stop());

@@ -1,5 +1,6 @@
 import { Deck, OrthographicView } from "@deck.gl/core";
 import { ScatterplotLayer, TextLayer } from "@deck.gl/layers";
+import type { RecentKind } from "./experience";
 import type { LanguagePack, PackCluster, PackEntry, ProgressStatus } from "./types";
 
 export type StatusOverlay = ReadonlyMap<string, ProgressStatus>;
@@ -57,6 +58,9 @@ export class AtlasMap {
   private statuses: StatusOverlay = new Map();
   private visibleEntries: PackEntry[] = [];
   private showLabels = false;
+  private recent: ReadonlyMap<string, RecentKind> = new Map();
+  private clusters: PackCluster[] = [];
+  private dark = true;
   private selected?: (entry: PackEntry) => void;
 
   constructor(container: HTMLDivElement, pack: LanguagePack, onSelect: (entry: PackEntry) => void) {
@@ -69,6 +73,8 @@ export class AtlasMap {
   setPack(pack: LanguagePack): void {
     this.pack = pack;
     this.visibleEntries = pack.entries;
+    this.recent = new Map();
+    this.clusters = pack.clusters;
     this.updateLayers();
   }
 
@@ -76,8 +82,13 @@ export class AtlasMap {
     this.visibleEntries = entries;
     this.statuses = statuses;
     this.showLabels = showLabels;
-    this.updateLayers(clusters);
+    this.clusters = clusters;
+    this.updateLayers();
   }
+
+  setRecent(recent: ReadonlyMap<string, RecentKind>): void { this.recent = recent; this.updateLayers(); }
+
+  setTheme(dark: boolean): void { this.dark = dark; this.updateLayers(); }
 
   resetView(container: HTMLDivElement): void {
     this.deck.finalize();
@@ -103,7 +114,7 @@ export class AtlasMap {
     });
   }
 
-  private updateLayers(clusters = this.pack.clusters): void {
+  private updateLayers(clusters = this.clusters): void {
     const points = new ScatterplotLayer<PackEntry>({
       id: "vocabulary-points",
       data: this.visibleEntries,
@@ -113,6 +124,7 @@ export class AtlasMap {
       radiusMinPixels: 0.7,
       radiusMaxPixels: 4,
       getFillColor: (entry) => COLORS[this.statuses.get(entry.id) ?? "unassessed"],
+      updateTriggers: { getFillColor: [this.statuses] },
       stroked: false,
       pickable: true,
       autoHighlight: true,
@@ -124,11 +136,29 @@ export class AtlasMap {
       getText: (cluster) => cluster.label.split(",")[0].trim().slice(0, 14),
       getSize: 10,
       sizeUnits: "pixels",
-      getColor: [46, 67, 55, 230],
+      getColor: this.dark ? [194, 214, 225, 230] : [46, 67, 55, 230],
       getTextAnchor: "middle",
       getAlignmentBaseline: "center",
       pickable: false,
     });
-    this.deck.setProps({ layers: [points, labels] });
+    // Draw recent words over the filtered map, including words hidden by filters.
+    const recentEntries = this.pack.entries.filter(entry => this.recent.has(entry.id));
+    const recent = new ScatterplotLayer<PackEntry>({
+      id: "recent-practice",
+      data: recentEntries,
+      getPosition: entryPosition,
+      radiusUnits: "pixels",
+      getRadius: 8,
+      stroked: true,
+      filled: true,
+      lineWidthUnits: "pixels",
+      getLineWidth: 2,
+      getFillColor: entry => this.recent.get(entry.id) === "mastered" ? [61, 255, 164, 170] : this.recent.get(entry.id) === "assessed" ? [70, 180, 255, 160] : [255, 188, 70, 150],
+      getLineColor: entry => this.recent.get(entry.id) === "mastered" ? [80, 255, 170, 255] : this.recent.get(entry.id) === "assessed" ? [94, 195, 255, 255] : [255, 199, 100, 255],
+      updateTriggers: { getFillColor: [this.recent], getLineColor: [this.recent] },
+      pickable: true,
+      autoHighlight: true,
+    });
+    this.deck.setProps({ layers: [points, labels, recent] });
   }
 }

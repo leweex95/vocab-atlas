@@ -1,4 +1,6 @@
 import "./style.css";
+import { darkTheme, recentWords, themePreference, THEME_KEY, type PracticeUpdate, type Theme } from "./experience";
+import { appendVoiceSettings } from "./speech";
 import { AtlasMap, b2AndBelowUnmastered, filterEntries } from "./map";
 import { AtlasApi, type ProgressResponse, type UserSettings } from "./api";
 import { appendSettingsForm, SAMPLING_MODES } from "./settings";
@@ -29,6 +31,17 @@ let statuses: ReadonlyMap<string, ProgressStatus> = new Map();
 let progressData: ProgressResponse | undefined;
 let progressMessage = "";
 let languageSwitchGeneration = 0;
+let theme: Theme = "dark";
+try { theme = themePreference(localStorage.getItem(THEME_KEY)); } catch { /* unavailable */ }
+const systemTheme = window.matchMedia("(prefers-color-scheme: dark)");
+function applyTheme(): void {
+  const dark = darkTheme(theme, systemTheme.matches);
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+  document.querySelector("meta[name=theme-color]")?.setAttribute("content", dark ? "#111821" : "#f3f2ec");
+  atlas?.setTheme(dark);
+}
+applyTheme();
+systemTheme.addEventListener("change", applyTheme);
 
 async function fetchJson<T>(url: string): Promise<T> {
   const response = await fetch(url);
@@ -72,6 +85,7 @@ async function loadPack(item: PackIndexItem): Promise<LanguagePack> {
 }
 
 async function refreshProgress(): Promise<void> {
+  const currentPack = pack;
   statuses = new Map();
   progressData = undefined;
   if (!api.configured) {
@@ -85,7 +99,8 @@ async function refreshProgress(): Promise<void> {
     return;
   }
   try {
-    const result = canonicalProgress(pack, await api.progress(pack.manifest.language_id));
+    const result = canonicalProgress(currentPack, await api.progress(currentPack.manifest.language_id));
+    if (pack !== currentPack) return;
     const validIds = new Set(pack.entries.map((entry) => entry.id));
     const validStatuses = new Set(Object.keys(statusLabels));
     statuses = new Map(result.progress
@@ -94,7 +109,7 @@ async function refreshProgress(): Promise<void> {
     progressData = result;
     progressMessage = "";
   } catch (error) {
-    progressMessage = error instanceof Error ? error.message : "Private progress is unavailable.";
+    if (pack === currentPack) progressMessage = error instanceof Error ? error.message : "Private progress is unavailable.";
   }
 }
 
@@ -103,6 +118,7 @@ function openPanel(title: string): HTMLElement | null {
   if (!panel) return null;
   panel.dispatchEvent(new Event("panelclose"));
   panel.replaceChildren();
+  panel.classList.toggle("practice-panel", title === "Practice");
   const close = document.createElement("button");
   close.className = "close-detail";
   close.type = "button";
@@ -221,15 +237,39 @@ function renderStats(): void {
 function renderPracticePanel(): void {
   const panel = openPanel("Practice");
   if (!panel) return;
-  renderPractice(panel, api, pack.manifest.language_id, pack.manifest.default_locale, async () => {
+  const selectedPack = pack;
+  let closed = false;
+  const showRecent = (update: PracticeUpdate, before = statuses) => {
+    if (closed || pack !== selectedPack) return;
+    const recent = recentWords(update, before, statuses, pack.aliases);
+    atlas.setRecent(recent);
+    const count = document.querySelector<HTMLElement>("#recent-count");
+    if (count) count.textContent = recent.size ? `${recent.size} recent words · ${[...recent.values()].filter(v => v === "mastered").length} newly mastered` : "";
+  };
+  panel.addEventListener("panelclose", () => { closed = true; }, { once: true });
+  renderPractice(panel, api, pack.manifest.language_id, pack.manifest.default_locale, async (update) => {
+    const before = statuses;
+    showRecent({ detected: update.detected });
     await refreshProgress();
+    if (closed || pack !== selectedPack) return;
     updateMap();
-  }, pack);
+    showRecent(update, before);
+  }, pack, showRecent);
 }
 
 async function renderSettings(): Promise<void> {
   const panel = openPanel("Settings");
   if (!panel) return;
+  const appearance = document.createElement("label");
+  appearance.className = "theme-setting";
+  appearance.textContent = "Appearance";
+  const selector = document.createElement("select");
+  for (const value of ["dark", "light", "system"]) selector.add(new Option(value[0].toUpperCase() + value.slice(1), value));
+  selector.value = theme;
+  selector.onchange = () => { theme = themePreference(selector.value); try { localStorage.setItem(THEME_KEY, theme); } catch { /* unavailable */ } applyTheme(); };
+  appearance.append(selector);
+  panel.append(appearance);
+  appendVoiceSettings(panel, [pack.manifest.default_locale, ...pack.manifest.pronunciation_variants.map(v => v.locale)]);
   const message = document.createElement("p");
   message.className = "panel-feedback";
   panel.append(message);
@@ -382,8 +422,8 @@ async function initialize(): Promise<void> {
         <fieldset class="cefr-filter"><legend>CEFR level</legend>${["A1", "A2", "B1", "B2", "C1", "C2"].map((level) => `<label><input type="checkbox" name="cefr-level" value="${level}" checked /> ${level}</label>`).join("")}</fieldset>
         <p id="cefr-count" class="result-count"></p>
         <label class="check-control"><input id="show-labels" type="checkbox" /> Cluster labels</label>
-        <div class="legend" aria-label="Progress legend">${Object.entries(statusLabels).map(([value, label]) => `<div><span class="swatch ${value}"></span>${label}</div>`).join("")}</div>
-        <p id="result-count" class="result-count"></p><button id="reset-view" class="reset-button" type="button">Reset map view</button>
+        <div class="legend" aria-label="Progress legend">${Object.entries(statusLabels).map(([value, label]) => `<div><span class="swatch ${value}"></span>${label}</div>`).join("")}<div><span class="swatch recent-detected"></span>Recently detected (unverified)</div><div><span class="swatch recent-assessed"></span>Recently assessed</div><div><span class="swatch recent-mastered"></span>Newly mastered</div></div>
+        <p id="recent-count" class="result-count" role="status"></p><p id="result-count" class="result-count"></p><button id="reset-view" class="reset-button" type="button">Reset map view</button>
       </aside>
       <section class="map-workspace" aria-label="Vocabulary map"><div class="map-heading"><div><p class="eyebrow">VOCABULARY FIELD</p><h1 id="pack-title"></h1></div><p class="map-instruction">Select a point to inspect its word</p></div><div id="atlas-canvas" class="atlas-canvas"></div><aside id="word-detail" class="word-detail" aria-live="polite"></aside></section>
     </section>`;
@@ -441,6 +481,8 @@ async function initialize(): Promise<void> {
       const nextPack = await loadPack(item);
       if (generation !== languageSwitchGeneration) return;
       pack = nextPack;
+      const recentCount = document.querySelector<HTMLElement>("#recent-count");
+      if (recentCount) recentCount.textContent = "";
       try { localStorage.setItem(activeLanguageStorageKey, item.language_id); } catch { /* Selection still applies for this session. */ }
       await refreshProgress();
       if (generation !== languageSwitchGeneration) return;
@@ -473,7 +515,14 @@ async function initialize(): Promise<void> {
   updateLanguagePicker();
   document.querySelector<HTMLElement>("#environment-tag")!.textContent = pack.manifest.pack_version.includes("synthetic") ? "SYNTHETIC DATA" : "";
   const canvas = document.querySelector<HTMLDivElement>("#atlas-canvas")!;
-  atlas = new AtlasMap(canvas, pack, renderDetails);
+  atlas = new AtlasMap(canvas, pack, entry => {
+    const panel = document.querySelector<HTMLElement>("#word-detail");
+    if (panel?.classList.contains("practice-panel") && panel.classList.contains("open")) {
+      const count = document.querySelector<HTMLElement>("#recent-count");
+      if (count) count.textContent = `${entry.lemma} · ${statusLabels[statuses.get(entry.id) ?? "unassessed"]}`;
+    } else renderDetails(entry);
+  });
+  applyTheme();
   setClusterOptions(pack.clusters);
   document.querySelector<HTMLInputElement>("#search")?.addEventListener("input", updateMap);
   document.querySelector<HTMLSelectElement>("#status-filter")?.addEventListener("change", updateMap);
