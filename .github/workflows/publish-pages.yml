@@ -7,7 +7,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: vocab-atlas-pages
+  group: vocab-atlas-pages-${{ github.ref }}
   cancel-in-progress: false
 jobs:
   verify:
