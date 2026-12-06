@@ -1,10 +1,8 @@
 import type { AtlasApi, DailyCardResponse } from "./api";
 import type { LanguagePack, PackEntry } from "./types";
 
-export function voiceForLocale<T extends { lang: string }>(locale: string, voices: T[]): T | undefined {
-  const expected = locale.toLocaleLowerCase();
-  return voices.find((voice) => voice.lang.toLocaleLowerCase() === expected);
-}
+import { speakText, voiceForLocale } from "./speech";
+export { voiceForLocale } from "./speech";
 
 export function appendWordMetadata(container: HTMLElement, entry: PackEntry): void {
   const metadata = document.createElement("p");
@@ -89,13 +87,7 @@ export function appendPronunciations(container: HTMLElement, entry: PackEntry, p
     button.type = "button";
     button.textContent = `Play ${variant.label}`;
     button.onclick = () => {
-      const voice = voiceForLocale(variant.locale, speechSynthesis.getVoices());
-      if (!voice) return;
-      const utterance = new SpeechSynthesisUtterance(entry.lemma);
-      utterance.lang = variant.locale;
-      utterance.voice = voice;
-      speechSynthesis.cancel();
-      speechSynthesis.speak(utterance);
+      speakText(entry.stress_form ?? entry.lemma, variant.locale);
     };
     section.append(button);
     return { button, variant };
