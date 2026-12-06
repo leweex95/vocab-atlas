@@ -317,13 +317,14 @@ function updateMap(): void {
   const status = document.querySelector<HTMLSelectElement>("#status-filter")?.value ?? "all";
   const clusterId = document.querySelector<HTMLSelectElement>("#cluster-filter")?.value ?? "all";
   const levels = new Set([...document.querySelectorAll<HTMLInputElement>('[name="cefr-level"]:checked')].map((input) => input.value));
-  const visible = filterEntries(pack.entries, query, status, clusterId, statuses, levels);
+  const synthetic = pack.manifest.pack_version.includes("synthetic");
+  const visible = filterEntries(pack.entries, query, status, clusterId, statuses, levels, synthetic);
   const visibleClusters = clusterId === "all" ? pack.clusters : pack.clusters.filter((cluster) => cluster.id === clusterId);
   const showLabels = document.querySelector<HTMLInputElement>("#show-labels")?.checked ?? false;
   atlas.setData(visible, statuses, visibleClusters, showLabels);
   const count = document.querySelector<HTMLElement>("#result-count");
   const classifiedTotal = pack.entries.filter((entry) => Boolean(entry.cefr_level)).length;
-  if (count) count.textContent = `${visible.length.toLocaleString()} / ${classifiedTotal.toLocaleString()} CEFR words`;
+  if (count) count.textContent = synthetic ? `${visible.length} / ${pack.entries.length} synthetic demo entries` : `${visible.length.toLocaleString()} / ${classifiedTotal.toLocaleString()} CEFR words`;
   const levelCount = document.querySelector<HTMLElement>("#cefr-count");
   if (levelCount) {
     const classified = pack.entries.filter((entry) => entry.cefr_level).length;
@@ -357,6 +358,8 @@ function setClusterOptions(clusters: LanguagePack["clusters"]): void {
 async function initialize(): Promise<void> {
   const index = await fetchJson<{ packs: PackIndexItem[] }>(`${import.meta.env.BASE_URL}packs/index.json`);
   packIndex = index.packs.filter((item) => item.language_id !== "qaa");
+  // Public preview deliberately contains only synthetic data until real packs are approved.
+  if (!packIndex.length) packIndex = index.packs.filter((item) => item.language_id === "qaa");
   if (!packIndex.length) throw new Error("No language packs are installed");
   let savedLanguageId: string | null = null;
   try { savedLanguageId = localStorage.getItem(activeLanguageStorageKey); } catch { /* Storage can be disabled. */ }

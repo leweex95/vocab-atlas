@@ -24,15 +24,16 @@ export function filterEntries(
   clusterId: string,
   statuses: StatusOverlay,
   levels?: ReadonlySet<string>,
+  includeUnclassified = false,
 ): PackEntry[] {
   const normalizedQuery = normalizeSearch(query);
   return entries.filter((entry) => {
-    if (!entry.cefr_level) return false;
+    if (!entry.cefr_level && !includeUnclassified) return false;
     const matchesText = !normalizedQuery || normalizeSearch(entry.lemma).includes(normalizedQuery)
       || entry.forms.some((form) => normalizeSearch(form) === normalizedQuery);
     const matchesStatus = status === "all" || (statuses.get(entry.id) ?? "unassessed") === status;
     const matchesCluster = clusterId === "all" || entry.cluster_id === clusterId;
-    const matchesLevel = !levels || levels.has(entry.cefr_level);
+    const matchesLevel = !entry.cefr_level ? includeUnclassified : !levels || levels.has(entry.cefr_level);
     return matchesText && matchesStatus && matchesCluster && matchesLevel;
   });
 }

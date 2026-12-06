@@ -1,2 +1,0 @@
-[console_scripts]
-vocab-atlas = vocab_atlas.__main__:main

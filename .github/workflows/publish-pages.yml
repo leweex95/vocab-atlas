@@ -1,0 +1,101 @@
+name: Publish Vocab Atlas preview
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: vocab-atlas-pages
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            pages/package-lock.json
+            worker/package-lock.json
+      - run: python -m pip install -e ".[test]"
+      - run: python -m pytest
+      - run: python -m vocab_atlas validate pages/public/packs/qaa
+      - run: npm --prefix worker ci
+      - run: npm --prefix worker run typecheck
+      - run: npm --prefix worker test
+      - run: npm --prefix pages ci
+      - run: npm --prefix pages test
+      - name: Stage only tracked public UI and synthetic pack
+        run: |
+          mkdir -p "$RUNNER_TEMP/preview"
+          git archive HEAD pages/index.html pages/package.json pages/package-lock.json pages/tsconfig.json pages/vite.config.ts pages/src pages/tests pages/ATTRIBUTION.md pages/public/packs/qaa | tar -x -C "$RUNNER_TEMP/preview" --strip-components=1
+          python -m vocab_atlas build --lang qaa --fixture --limit 100 --out "$RUNNER_TEMP/preview/public/packs/qaa"
+          printf '%s\n' '{"schema_version":1,"packs":[{"language_id":"qaa","display_name":"Synthetic UI preview (not vocabulary data)","manifest":"qaa/manifest.json"}]}' > "$RUNNER_TEMP/preview/public/packs/index.json"
+          python -m vocab_atlas validate "$RUNNER_TEMP/preview/public/packs/qaa"
+          npm --prefix "$RUNNER_TEMP/preview" ci
+          VITE_BASE_PATH=/vocab-atlas-pages/ npm --prefix "$RUNNER_TEMP/preview" run build
+          rm -rf "$RUNNER_TEMP/preview/node_modules" "$RUNNER_TEMP/preview/dist"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: preview-source
+          path: ${{ runner.temp }}/preview
+          if-no-files-found: error
+  publish:
+    needs: verify
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check publishing credentials
+        env:
+          TOKEN: ${{ secrets.PAGES_REPO_TOKEN }}
+        run: |
+          test -n "$TOKEN" || { echo "::error::Set PAGES_REPO_TOKEN with Contents read/write on vocab-atlas-pages."; exit 1; }
+      - name: Reject stale source revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/master" --jq .object.sha)" = "$GITHUB_SHA"
+      - uses: actions/download-artifact@v4
+        with:
+          name: preview-source
+          path: preview
+      - uses: actions/checkout@v4
+        with:
+          repository: leweex95/vocab-atlas-pages
+          ref: master
+          token: ${{ secrets.PAGES_REPO_TOKEN }}
+          path: public-site
+      - name: Sync public frontend only
+        run: |
+          for dir in src tests public/packs/qaa; do
+            mkdir -p "public-site/$dir"
+            rsync -a --delete "preview/$dir/" "public-site/$dir/"
+          done
+          for file in index.html package.json package-lock.json tsconfig.json vite.config.ts ATTRIBUTION.md; do
+            cp "preview/$file" "public-site/$file"
+          done
+          # Never overwrite separately reviewed packs or silently remove their index entries.
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          path = Path("public-site/public/packs/index.json")
+          preview = json.loads(Path("preview/public/packs/index.json").read_text())
+          current = json.loads(path.read_text()) if path.exists() else preview
+          current["packs"] = [p for p in current["packs"] if p["language_id"] != "qaa"] + preview["packs"]
+          path.write_text(json.dumps(current, indent=2) + "\n")
+          PY
+          cd public-site
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- src tests public/packs/qaa public/packs/index.json index.html package.json package-lock.json tsconfig.json vite.config.ts ATTRIBUTION.md
+          if ! git diff --cached --quiet; then
+            git commit -m "Sync verified Vocab Atlas UI from $GITHUB_SHA"
+            git push origin HEAD:master
+          fi

@@ -15,3 +15,5 @@ pages/dist/
 worker/node_modules/
 pages/public/packs/en/**
 pages/public/packs/ru/**
+
+*.egg-info/

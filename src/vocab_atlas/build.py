@@ -102,8 +102,8 @@ def build_pack(
         "neighbors.json": neighbors,
         "sources.json": sources,
     }
-    if not fixture:
-        records.update(worker_assets(entries, neighbors))
+    # Exercise the production compact/sharded format with deterministic fixtures too.
+    records.update(worker_assets(entries, neighbors))
     for filename, value in records.items():
         (target / filename).write_text(json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
     assets = {

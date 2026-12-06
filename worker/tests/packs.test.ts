@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { readFile } from "node:fs/promises";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { loadPack, loadPackEntry, loadPackNeighbors } from "../src/packs";
@@ -107,23 +110,32 @@ describe("language pack loading", () => {
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes(shardName))).toBe(true);
   });
 
-  it("loads the installed English Worker assets and a neighbor shard", async () => {
-    const root = fileURLToPath(new URL("../../pages/public/", import.meta.url));
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      const path = new URL(String(input)).pathname.replace(/^\//, "");
-      try { return new Response(await readFile(join(root, path))); }
-      catch { return new Response("missing", { status: 404 }); }
-    });
-    vi.stubGlobal("fetch", fetchMock);
-    const pack = await loadPack("en", { PACKS_ORIGIN: "https://installed.example" });
-    expect(pack?.entries.length).toBeGreaterThan(10_000);
-    const school = pack!.entries.find((entry) => entry.lemma === "school" && !entry.canonical_id)!;
-    const fullSchool = await loadPackEntry(pack!, school.id);
-    expect(fullSchool.id).toBe(school.id);
-    expect(fullSchool.senses.length).toBeGreaterThan(0);
-    expect(fullSchool.x).not.toBe(0);
-    const neighbors = await loadPackNeighbors(pack!, [school.id]);
-    expect(neighbors[school.id].length).toBeGreaterThan(0);
-    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/neighbors.json"))).toBe(false);
+  it("loads generated synthetic Worker assets and a neighbor shard", async () => {
+    const source = fileURLToPath(new URL("../../", import.meta.url));
+    const root = mkdtempSync(join(tmpdir(), "vocab-worker-"));
+    try {
+      // The Python generator and Worker reader must agree on the real wire format.
+      execFileSync(process.env.PYTHON || (process.platform === "win32" ? "python" : "python3"),
+        ["-m", "vocab_atlas", "build", "--lang", "en", "--fixture", "--limit", "100", "--out", join(root, "packs", "en")],
+        { cwd: source, env: { ...process.env, PYTHONPATH: join(source, "src") } });
+      writeFileSync(join(root, "packs", "index.json"), JSON.stringify({ packs: [{ language_id: "en", manifest: "en/manifest.json" }] }));
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const path = new URL(String(input)).pathname.replace(/^\//, "");
+        try { return new Response(await readFile(join(root, path))); }
+        catch { return new Response("missing", { status: 404 }); }
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      const pack = await loadPack("en", { PACKS_ORIGIN: "https://generated-fixture.example" });
+      expect(pack?.entries.length).toBe(100);
+      const entry = pack!.entries[0];
+      const full = await loadPackEntry(pack!, entry.id);
+      expect(full.id).toBe(entry.id);
+      expect(full.senses.length).toBeGreaterThan(0);
+      expect(full.x).not.toBe(0);
+      const neighbors = await loadPackNeighbors(pack!, [entry.id]);
+      expect(neighbors[entry.id].length).toBeGreaterThan(0);
+      expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/neighbors.json"))).toBe(false);
+      expect(fetchMock.mock.calls.some(([url]) => /neighbors_[0-9a-f]{2}\.json$/.test(String(url)))).toBe(true);
+    } finally { rmSync(root, { recursive: true, force: true }); }
   }, 30_000);
 });
