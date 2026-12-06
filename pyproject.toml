@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vocab-atlas"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=8,<9", "python-dotenv>=1,<2"]
+build = ["numpy>=1.26,<3", "sentence-transformers==5.7.0", "umap-learn==0.6.0", "scikit-learn>=1.4,<2", "wordfreq==3.1.1"]
+cefr = ["openpyxl>=3.1,<4", "xlrd>=2,<3"]
+textgenhub = ["textgenhub==1.2.3; python_version >= '3.13'"]
+local = ["python-dotenv>=1,<2"]
+
+[project.scripts]
+vocab-atlas = "vocab_atlas.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

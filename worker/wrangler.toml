@@ -1,0 +1,21 @@
+name = "vocab-atlas-api"
+main = "src/index.ts"
+compatibility_date = "2024-12-05"
+
+[vars]
+PAGES_ORIGIN = "http://localhost:5173"
+PACKS_ORIGIN = "http://localhost:5173"
+ACCESS_ISSUER = "https://your-team.cloudflareaccess.com"
+ACCESS_AUD = "not-configured"
+ALLOWED_USERS = "not-configured"
+PROVIDER_MODE = "disabled"
+VIO_AGENT = "VocabAtlas"
+LLM_MODEL = "gpt-4o-mini"
+STT_MODEL = "whisper-1"
+DAILY_PROVIDER_BUDGET = "10"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "vocab-atlas"
+database_id = "00000000-0000-0000-0000-000000000001"
+migrations_dir = "migrations"

@@ -1,0 +1,20 @@
+Metadata-Version: 2.4
+Name: vocab-atlas
+Version: 0.1.0
+Requires-Python: >=3.11
+Provides-Extra: test
+Requires-Dist: pytest<9,>=8; extra == "test"
+Requires-Dist: python-dotenv<2,>=1; extra == "test"
+Provides-Extra: build
+Requires-Dist: numpy<3,>=1.26; extra == "build"
+Requires-Dist: sentence-transformers==5.7.0; extra == "build"
+Requires-Dist: umap-learn==0.6.0; extra == "build"
+Requires-Dist: scikit-learn<2,>=1.4; extra == "build"
+Requires-Dist: wordfreq==3.1.1; extra == "build"
+Provides-Extra: cefr
+Requires-Dist: openpyxl<4,>=3.1; extra == "cefr"
+Requires-Dist: xlrd<3,>=2; extra == "cefr"
+Provides-Extra: textgenhub
+Requires-Dist: textgenhub==1.2.3; python_version >= "3.13" and extra == "textgenhub"
+Provides-Extra: local
+Requires-Dist: python-dotenv<2,>=1; extra == "local"

@@ -1,0 +1,83 @@
+name: Publish reviewed language pack
+on:
+  workflow_dispatch:
+    inputs:
+      entries_path:
+        description: Private path to a reviewed normalized entry JSON array
+        required: true
+        type: string
+      sources_path:
+        description: Private path to the license-reviewed source manifest
+        required: true
+        type: string
+      public_repository:
+        description: Public Pages repository in owner/name form
+        required: true
+        type: string
+      license_reviewed:
+        description: Confirm legal review and redistribution approval
+        required: true
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  publish:
+    if: inputs.license_reviewed == true
+    environment: public-pack-publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e ".[build]"
+      - name: Validate source review and build the pack
+        env:
+          ENTRIES_PATH: ${{ inputs.entries_path }}
+          SOURCES_PATH: ${{ inputs.sources_path }}
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          entries = json.loads(Path(os.environ["ENTRIES_PATH"]).read_text(encoding="utf-8"))
+          sources = json.loads(Path(os.environ["SOURCES_PATH"]).read_text(encoding="utf-8"))
+          if len(entries) != 10000:
+              raise SystemExit("Publishing requires exactly 10,000 reviewed lemmas")
+          if sources.get("license_reviewed") is not True or not sources.get("sources"):
+              raise SystemExit("Source manifest has not passed the license review gate")
+          PY
+          python -m vocab_atlas build --lang en --limit 10000 --input "$ENTRIES_PATH" --sources "$SOURCES_PATH" --out dist/packs/en
+          python -m vocab_atlas validate dist/packs/en
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.public_repository }}
+          token: ${{ secrets.PAGES_REPO_TOKEN }}
+          path: public-pages
+      - name: Stage allowlisted assets only
+        run: |
+          install -d public-pages/public/packs/en
+          for asset in manifest.json entries.json clusters.json neighbors.json sources.json; do
+            install -m 0644 "dist/packs/en/$asset" "public-pages/public/packs/en/$asset"
+          done
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          path = Path("public-pages/public/packs/index.json")
+          index = json.loads(path.read_text(encoding="utf-8"))
+          packs = [item for item in index["packs"] if item["language_id"] != "en"]
+          packs.append({"language_id": "en", "display_name": "English", "manifest": "en/manifest.json"})
+          index["packs"] = packs
+          path.write_text(json.dumps(index, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          PY
+      - name: Commit reviewed assets
+        working-directory: public-pages
+        env:
+          PUBLIC_REPOSITORY: ${{ inputs.public_repository }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add public/packs/index.json public/packs/en/manifest.json public/packs/en/entries.json public/packs/en/clusters.json public/packs/en/neighbors.json public/packs/en/sources.json
+          git diff --cached --quiet && exit 0
+          git commit -m "Publish reviewed English pack"
+          git push

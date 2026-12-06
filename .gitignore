@@ -1,0 +1,17 @@
+.env
+.env.*
+!.env.example
+.dev.vars
+.wrangler/
+.cache/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+dist/
+node_modules/
+pages/dist/
+worker/node_modules/
+pages/public/packs/en/**
+pages/public/packs/ru/**

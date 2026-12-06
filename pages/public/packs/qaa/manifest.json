@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "pack_version": "0.1.0-synthetic",
+  "language_id": "qaa",
+  "display_name": "Synthetic Script (test only)",
+  "direction": "ltr",
+  "default_locale": "qaa",
+  "pronunciation_variants": [{ "id": "qaa", "label": "Synthetic voice", "locale": "qaa" }],
+  "entry_count": 1,
+  "assets": {
+    "entries": { "path": "entries.json", "sha256": "2c648a7411e4b9aa51b48f3079dd3ffe9885451a6a2d8e9d0dc2828a28d99d2e" },
+    "clusters": { "path": "clusters.json", "sha256": "0ba18dd25c4f6332fab9d8e03ade9c75c498b1f49154537af624916af4321008" },
+    "neighbors": { "path": "neighbors.json", "sha256": "fc61b896984bef71a4d78bacbabbf0a7a2e0459ccf8a21cc567c7d54eed9aaed" },
+    "sources": { "path": "sources.json", "sha256": "10e17e134f2eab087ad7055104308f6b135fe74376e4072cc8c371e2d4533b5f" }
+  },
+  "embedding_model": "synthetic-fixture",
+  "build_seed": 23,
+  "assessment_prompt_version": "1",
+  "assessment_prompt_templates": ["Describe a fictional event and explain why it mattered."]
+}

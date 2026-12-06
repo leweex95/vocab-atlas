@@ -1,0 +1,3 @@
+[
+  { "id": "qaa:00000001", "lemma": "ლუმა", "frequency_rank": null, "forms": ["ლუმას", "ლუმები"], "senses": [{ "id": "s1", "pos": "noun", "definition": "a fictional token used to test Unicode handling", "examples": [], "source_id": "synthetic" }], "pronunciations": [{ "variant_id": "qaa", "ipa": null, "audio_url": null }], "cluster_id": "c00", "x": 0.5, "y": 0.5 }
+]
