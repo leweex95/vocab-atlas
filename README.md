@@ -33,6 +33,11 @@ npm --prefix pages test
 npm --prefix pages run build
 ```
 
-## Publication Status
+## Publication
 
-The public repository `leweex95/vocab-atlas-pages` is the static UI distribution. Master commits trigger the `Publish Vocab Atlas preview` workflow after Python, Worker and frontend checks. Set `PAGES_REPO_TOKEN` in this repository to a token with Contents read/write on the public repository only; enable GitHub Actions as the Pages source in the public repository. The public workflow builds at `/vocab-atlas-pages/` and deploys on master pushes. The preview uses explicitly labeled synthetic data only. Real English and Russian packs are excluded from Git and require separately reviewed publication; the existing manual pack-publishing workflow is not a full production release path. Worker authentication, D1, and live provider behavior remain unverified. No private API is configured for the preview.
+Two independent workflows publish to `leweex95/vocab-atlas-pages`, using the existing `PAGES_REPO_TOKEN` (Contents read/write on that repository). GitHub Pages deploys on public master pushes.
+
+- **Publish Vocab Atlas UI** runs on master commits; it verifies the application and synchronizes only frontend code and build configuration. It never writes the public pack index or any language-pack directory.
+- **Publish reviewed language packs** runs only via Actions → Run workflow on `master`. Select `both`, `en` or `ru` and confirm `license_reviewed` after reviewing [CEFR terms](docs/CEFR_DATA_SOURCES.md) and [attribution](pages/ATTRIBUTION.md). This authorizes downloads and redistribution. The workflow generates only the selected real packs, checks their full and compact assets and all 16 neighbor shards, stores a seven-day artifact, then publishes only those packs and updates their discovery records. The other language and synthetic preview are preserved. Failed publish jobs can be retried while the artifact exists without regenerating embeddings. No Kelly data is published. Both publishing jobs share a concurrency group; GitHub can replace a pending job when another arrives, so avoid overlapping publication requests.
+
+Local data-only generation: `python scripts/setup.py --packs-only --language both` (or `en`/`ru`). Use `--rebuild` for explicit refresh. The public site remains synthetic until the first approved real pack publication; the UI hides the synthetic pack when real packs exist. Production Worker authentication, D1, and live provider behavior remain unverified.

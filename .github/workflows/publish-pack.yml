@@ -1,83 +1,96 @@
-name: Publish reviewed language pack
+name: Publish reviewed language packs
 on:
   workflow_dispatch:
     inputs:
-      entries_path:
-        description: Private path to a reviewed normalized entry JSON array
+      language:
+        description: Language to regenerate
+        type: choice
+        options: [both, en, ru]
+        default: both
         required: true
-        type: string
-      sources_path:
-        description: Private path to the license-reviewed source manifest
-        required: true
-        type: string
-      public_repository:
-        description: Public Pages repository in owner/name form
-        required: true
-        type: string
       license_reviewed:
-        description: Confirm legal review and redistribution approval
-        required: true
+        description: Authorize source downloads and confirm public redistribution terms have been reviewed
         type: boolean
         default: false
+        required: true
 permissions:
   contents: read
 jobs:
-  publish:
-    if: inputs.license_reviewed == true
-    environment: public-pack-publish
-    runs-on: ubuntu-latest
+  generate:
+    if: github.ref == 'refs/heads/master' && inputs.license_reviewed == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      LANGUAGE: ${{ inputs.language }}
+      CUDA_VISIBLE_DEVICES: ""
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python -m pip install -e ".[build]"
-      - name: Validate source review and build the pack
-        env:
-          ENTRIES_PATH: ${{ inputs.entries_path }}
-          SOURCES_PATH: ${{ inputs.sources_path }}
+      - name: Install CPU-only Torch before build dependencies
         run: |
-          python - <<'PY'
-          import json, os
-          from pathlib import Path
-          entries = json.loads(Path(os.environ["ENTRIES_PATH"]).read_text(encoding="utf-8"))
-          sources = json.loads(Path(os.environ["SOURCES_PATH"]).read_text(encoding="utf-8"))
-          if len(entries) != 10000:
-              raise SystemExit("Publishing requires exactly 10,000 reviewed lemmas")
-          if sources.get("license_reviewed") is not True or not sources.get("sources"):
-              raise SystemExit("Source manifest has not passed the license review gate")
-          PY
-          python -m vocab_atlas build --lang en --limit 10000 --input "$ENTRIES_PATH" --sources "$SOURCES_PATH" --out dist/packs/en
-          python -m vocab_atlas validate dist/packs/en
+          python -m venv .venv
+          .venv/bin/python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Generate selected real packs (no UI build)
+        run: python scripts/setup.py --packs-only --language "$LANGUAGE"
+      - name: Validate and stage exact public assets
+        run: |
+          .venv/bin/python -m vocab_atlas.publish_packs --source pages/public/packs --destination "$RUNNER_TEMP/reviewed" --language "$LANGUAGE" --attribution pages/ATTRIBUTION.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reviewed-language-packs
+          path: ${{ runner.temp }}/reviewed
+          if-no-files-found: error
+          retention-days: 7
+  publish:
+    needs: generate
+    if: github.ref == 'refs/heads/master' && inputs.license_reviewed == true
+    environment: public-pack-publish
+    concurrency:
+      group: vocab-atlas-public-write
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      LANGUAGE: ${{ inputs.language }}
+    steps:
       - uses: actions/checkout@v4
         with:
-          repository: ${{ inputs.public_repository }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: reviewed-language-packs
+          path: reviewed
+      - uses: actions/checkout@v4
+        with:
+          repository: leweex95/vocab-atlas-pages
+          ref: master
           token: ${{ secrets.PAGES_REPO_TOKEN }}
-          path: public-pages
-      - name: Stage allowlisted assets only
-        run: |
-          install -d public-pages/public/packs/en
-          for asset in manifest.json entries.json clusters.json neighbors.json sources.json; do
-            install -m 0644 "dist/packs/en/$asset" "public-pages/public/packs/en/$asset"
-          done
-          python - <<'PY'
-          import json
-          from pathlib import Path
-          path = Path("public-pages/public/packs/index.json")
-          index = json.loads(path.read_text(encoding="utf-8"))
-          packs = [item for item in index["packs"] if item["language_id"] != "en"]
-          packs.append({"language_id": "en", "display_name": "English", "manifest": "en/manifest.json"})
-          index["packs"] = packs
-          path.write_text(json.dumps(index, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-          PY
-      - name: Commit reviewed assets
-        working-directory: public-pages
+          path: public-site
+      - name: Verify again and update selected packs only
         env:
-          PUBLIC_REPOSITORY: ${{ inputs.public_repository }}
+          PYTHONPATH: src
+        run: python -m vocab_atlas.publish_packs --source reviewed --destination public-site/public/packs --language "$LANGUAGE" --attribution reviewed/ATTRIBUTION.md
+      - name: Commit reviewed assets
+        working-directory: public-site
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add public/packs/index.json public/packs/en/manifest.json public/packs/en/entries.json public/packs/en/clusters.json public/packs/en/neighbors.json public/packs/en/sources.json
-          git diff --cached --quiet && exit 0
-          git commit -m "Publish reviewed English pack"
-          git push
+          git add -- public/packs/index.json public/packs/ATTRIBUTION.md
+          case "$LANGUAGE" in
+            en|ru) git add -- "public/packs/$LANGUAGE" ;;
+            both) git add -- public/packs/en public/packs/ru ;;
+            *) exit 1 ;;
+          esac
+          if ! git diff --cached --quiet; then
+            git commit -m "Publish reviewed $LANGUAGE language packs from $GITHUB_SHA"
+            git push origin HEAD:master
+          fi

@@ -1,5 +1,9 @@
 # Language Pack Attribution
 
+## Public pack redistribution
+
+English and Russian adapted vocabulary pack data is distributed under CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/), subject to the upstream attribution and license notices below and the per-pack `sources.json` records. This statement applies to the vocabulary data, not the application source. The CEFR-J source is attributed as The CEFR-J Wordlist Version 1.6, compiled by Yukio Tono, Tokyo University of Foreign Studies (https://www.cefr-j.org/download.html). The optional noncommercial Kelly list is not included in the public build.
+
 ## English (`en`)
 
 The default setup builds 10,000 single-word Princeton WordNet 3.0 entries, including definitions, examples and inflections, adds wordfreq 3.1.1 frequency ranks and attested regular forms where available, and uses pinned `intfloat/multilingual-e5-small` revision `614241f622f53c4eeff9890bdc4f31cfecc418b3` for embeddings, clusters, coordinates and neighbors. This includes 147 inflection and syntax-marker aliases. The CEFR-J-only default labels 5,215 base entries for display; unmatched entries remain in the generated pack but are not plotted. Multiword lemmas are excluded, WordNet does not cover every English word, and no IPA data is included. Transformations and source checksums are recorded in `public/packs/en/sources.json`.

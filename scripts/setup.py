@@ -142,81 +142,90 @@ def russian_pack_needs_build(pack_path: Path, api_snapshot: Path) -> bool:
 
 def setup(args: argparse.Namespace, python: Path) -> None:
     install_python_dependencies(python)
-    npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
-    if not npm:
-        raise RuntimeError("Node.js and npm must be installed and available on PATH")
-    vite_executable = ROOT / "pages" / "node_modules" / ".bin" / ("vite.cmd" if os.name == "nt" else "vite")
-    if not vite_executable.is_file():
-        run([npm, "ci", "--prefix", "pages"])
-    else:
-        print("Using existing Pages dependencies; npm ci is skipped.")
+    if not args.packs_only:
+        npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
+        if not npm:
+            raise RuntimeError("Node.js and npm must be installed and available on PATH")
+        vite_executable = ROOT / "pages" / "node_modules" / ".bin" / ("vite.cmd" if os.name == "nt" else "vite")
+        if not vite_executable.is_file():
+            run([npm, "ci", "--prefix", "pages"])
+        else:
+            print("Using existing Pages dependencies; npm ci is skipped.")
 
-    wordnet_archive = CACHE / "wordnet" / "WordNet-3.0.tar.gz"
-    download(WORDNET_URL, wordnet_archive, WORDNET_SHA256)
-    wordnet_dir = extract_wordnet(wordnet_archive, CACHE / "wordnet")
+    if args.language in ("both", "en"):
+        wordnet_archive = CACHE / "wordnet" / "WordNet-3.0.tar.gz"
+        download(WORDNET_URL, wordnet_archive, WORDNET_SHA256)
+        wordnet_dir = extract_wordnet(wordnet_archive, CACHE / "wordnet")
 
-    cefr_dir = CACHE / "cefr"
-    download(CEFRJ_URL, cefr_dir / "cefrj-wordlist-v1.6.zip", CEFRJ_SHA256)
-    if args.include_kelly:
-        download(KELLY_EN_URL, cefr_dir / "en_m3.xls", KELLY_EN_SHA256)
+        cefr_dir = CACHE / "cefr"
+        download(CEFRJ_URL, cefr_dir / "cefrj-wordlist-v1.6.zip", CEFRJ_SHA256)
+        if args.include_kelly:
+            download(KELLY_EN_URL, cefr_dir / "en_m3.xls", KELLY_EN_SHA256)
 
-    forms_dir = CACHE / "russian" / "openrussian"
-    for filename, expected_hash in OPENRUSSIAN_HASHES.items():
-        download(f"{OPENRUSSIAN_BASE}/{filename}", forms_dir / filename, expected_hash)
+    if args.language in ("both", "ru"):
+        forms_dir = CACHE / "russian" / "openrussian"
+        for filename, expected_hash in OPENRUSSIAN_HASHES.items():
+            download(f"{OPENRUSSIAN_BASE}/{filename}", forms_dir / filename, expected_hash)
 
     environment = os.environ.copy()
     environment["PYTHONPATH"] = str(ROOT / "src")
     environment.setdefault("HF_HOME", str(CACHE / "huggingface"))
-    russian_api = CACHE / "russian" / "openrussian-api-10k.json"
-    if args.rebuild or not russian_api.is_file():
-        run([str(python), "-m", "vocab_atlas", "fetch-russian-source", "--out", str(russian_api), "--limit", str(args.russian_limit)], env=environment)
-    elif json.loads(russian_api.read_text(encoding="utf-8")).get("slice") != f"rank 1-{args.russian_limit}":
-        run([str(python), "-m", "vocab_atlas", "fetch-russian-source", "--out", str(russian_api), "--limit", str(args.russian_limit)], env=environment)
-    else:
-        print(f"Using cached {russian_api.relative_to(ROOT)}")
+    if args.language in ("both", "ru"):
+        russian_api = CACHE / "russian" / "openrussian-api-10k.json"
+        if args.rebuild or not russian_api.is_file():
+            run([str(python), "-m", "vocab_atlas", "fetch-russian-source", "--out", str(russian_api), "--limit", str(args.russian_limit)], env=environment)
+        elif json.loads(russian_api.read_text(encoding="utf-8")).get("slice") != f"rank 1-{args.russian_limit}":
+            run([str(python), "-m", "vocab_atlas", "fetch-russian-source", "--out", str(russian_api), "--limit", str(args.russian_limit)], env=environment)
+        else:
+            print(f"Using cached {russian_api.relative_to(ROOT)}")
 
-    english_base = ROOT / "dist" / "packs" / "en-base"
-    english_pack = ROOT / "dist" / "packs" / "en"
-    russian_pack = ROOT / "dist" / "packs" / "ru"
-    installed_english = ROOT / "pages" / "public" / "packs" / "en"
-    if args.rebuild or english_pack_needs_build(installed_english, args.english_limit, args.include_kelly):
-        run([
-            str(python), "-m", "vocab_atlas", "build", "--lang", "en", "--limit", str(args.english_limit),
-            "--wordnet-dir", str(wordnet_dir), "--out", str(english_base),
-        ], env=environment)
-        cefr_command = [
-            str(python), "-m", "vocab_atlas", "enrich-cefr", str(english_base), "--lang", "en",
-            "--sources-dir", str(cefr_dir), "--out", str(english_pack),
-        ]
-        if not args.include_kelly:
-            cefr_command.append("--cefrj-only")
-        run(cefr_command, env=environment)
-        copy_pack(english_pack, ROOT / "pages" / "public" / "packs" / "en")
-    else:
-        run([str(python), "-m", "vocab_atlas", "validate", "pages/public/packs/en"], env=environment)
+    if args.language in ("both", "en"):
+        english_base = ROOT / "dist" / "packs" / "en-base"
+        english_pack = ROOT / "dist" / "packs" / "en"
+        installed_english = ROOT / "pages" / "public" / "packs" / "en"
+        if args.rebuild or english_pack_needs_build(installed_english, args.english_limit, args.include_kelly):
+            run([
+                str(python), "-m", "vocab_atlas", "build", "--lang", "en", "--limit", str(args.english_limit),
+                "--wordnet-dir", str(wordnet_dir), "--out", str(english_base),
+            ], env=environment)
+            cefr_command = [
+                str(python), "-m", "vocab_atlas", "enrich-cefr", str(english_base), "--lang", "en",
+                "--sources-dir", str(cefr_dir), "--out", str(english_pack),
+            ]
+            if not args.include_kelly:
+                cefr_command.append("--cefrj-only")
+            run(cefr_command, env=environment)
+            copy_pack(english_pack, ROOT / "pages" / "public" / "packs" / "en")
+        else:
+            run([str(python), "-m", "vocab_atlas", "validate", "pages/public/packs/en"], env=environment)
 
-    installed_russian = ROOT / "pages" / "public" / "packs" / "ru"
-    if args.rebuild or russian_pack_needs_build(installed_russian, russian_api):
-        run([
-            str(python), "-m", "vocab_atlas", "build", "--lang", "ru", "--limit", str(args.russian_limit),
-            "--openrussian-api", str(russian_api), "--openrussian-forms-dir", str(forms_dir), "--out", str(russian_pack),
-        ], env=environment)
-        copy_pack(russian_pack, ROOT / "pages" / "public" / "packs" / "ru")
-    else:
-        run([str(python), "-m", "vocab_atlas", "validate", "pages/public/packs/ru"], env=environment)
+    if args.language in ("both", "ru"):
+        russian_pack = ROOT / "dist" / "packs" / "ru"
+        installed_russian = ROOT / "pages" / "public" / "packs" / "ru"
+        if args.rebuild or russian_pack_needs_build(installed_russian, russian_api):
+            run([
+                str(python), "-m", "vocab_atlas", "build", "--lang", "ru", "--limit", str(args.russian_limit),
+                "--openrussian-api", str(russian_api), "--openrussian-forms-dir", str(forms_dir), "--out", str(russian_pack),
+            ], env=environment)
+            copy_pack(russian_pack, ROOT / "pages" / "public" / "packs" / "ru")
+        else:
+            run([str(python), "-m", "vocab_atlas", "validate", "pages/public/packs/ru"], env=environment)
 
-    run([str(python), "-m", "vocab_atlas", "validate", "pages/public/packs/en"], env=environment)
-    run([str(python), "-m", "vocab_atlas", "validate", "pages/public/packs/ru"], env=environment)
-    run([str(python), "-m", "pytest"], env=environment)
-    run([npm, "--prefix", "pages", "test"])
-    run([npm, "--prefix", "pages", "run", "build"])
-    print("Setup complete. Start the app with: npm --prefix pages run dev")
+    for language in ("en", "ru") if args.language == "both" else (args.language,):
+        run([str(python), "-m", "vocab_atlas", "validate", f"pages/public/packs/{language}"], env=environment)
+    if not args.packs_only:
+        run([str(python), "-m", "pytest"], env=environment)
+        run([npm, "--prefix", "pages", "test"])
+        run([npm, "--prefix", "pages", "run", "build"])
+        print("Setup complete. Start the app with: npm --prefix pages run dev")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Download sources and build Vocab Atlas locally; generated pack JSON stays out of Git.")
     parser.add_argument("--english-limit", type=int, default=10_000)
     parser.add_argument("--russian-limit", type=int, default=10_000)
+    parser.add_argument("--language", choices=("both", "en", "ru"), default="both")
+    parser.add_argument("--packs-only", action="store_true", help="generate and validate data without Node or frontend checks")
     parser.add_argument("--rebuild", action="store_true", help="rebuild packs even if validated local packs already exist")
     parser.add_argument("--include-kelly", action="store_true", help="include Kelly English CEFR labels; noncommercial CC BY-NC-SA terms apply")
     parser.add_argument("--_inside-venv", action="store_true", help=argparse.SUPPRESS)
@@ -230,7 +239,9 @@ def main() -> None:
         if not python.is_file():
             print(f"Creating virtual environment at {environment_dir}")
             venv.create(environment_dir, with_pip=True)
-        forwarded = ["--_inside-venv"]
+        forwarded = ["--_inside-venv", "--language", args.language]
+        if args.packs_only:
+            forwarded.append("--packs-only")
         if args.rebuild:
             forwarded.append("--rebuild")
         if args.include_kelly:
