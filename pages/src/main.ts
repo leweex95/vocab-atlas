@@ -85,6 +85,7 @@ async function loadPack(item: PackIndexItem): Promise<LanguagePack> {
 }
 
 async function refreshProgress(): Promise<void> {
+  const currentPack = pack;
   statuses = new Map();
   progressData = undefined;
   if (!api.configured) {
@@ -98,7 +99,8 @@ async function refreshProgress(): Promise<void> {
     return;
   }
   try {
-    const result = canonicalProgress(pack, await api.progress(pack.manifest.language_id));
+    const result = canonicalProgress(currentPack, await api.progress(currentPack.manifest.language_id));
+    if (pack !== currentPack) return;
     const validIds = new Set(pack.entries.map((entry) => entry.id));
     const validStatuses = new Set(Object.keys(statusLabels));
     statuses = new Map(result.progress
@@ -107,7 +109,7 @@ async function refreshProgress(): Promise<void> {
     progressData = result;
     progressMessage = "";
   } catch (error) {
-    progressMessage = error instanceof Error ? error.message : "Private progress is unavailable.";
+    if (pack === currentPack) progressMessage = error instanceof Error ? error.message : "Private progress is unavailable.";
   }
 }
 

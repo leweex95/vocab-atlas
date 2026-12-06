@@ -1,6 +1,6 @@
 import type { AssessmentResult, AtlasApi, PracticeSession } from "./api";
 import type { LanguagePack } from "./types";
-import { detectedWords, renderLocalPractice, type BrowserRecognition, type RecognitionConstructor } from "./localPractice";
+import { detectedWords, prepareWordDetection, renderLocalPractice, type BrowserRecognition, type RecognitionConstructor } from "./localPractice";
 
 import { installPracticeShortcuts, nextQuestionButton, showNext, type PracticeUpdate } from "./experience";
 import { speakText } from "./speech";
@@ -40,6 +40,7 @@ export function renderPractice(container: HTMLElement, api: AtlasApi, languageId
   let completed = false;
   let closed = false;
   let browserDiscarded = false;
+  if (pack) prepareWordDetection(pack.entries, locale);
   const detected = () => pack ? detectedWords(transcript.value, pack.entries, locale).map(entry => entry.id) : [];
   const browser = window as Window & { SpeechRecognition?: RecognitionConstructor; webkitSpeechRecognition?: RecognitionConstructor };
   const Recognition = browser.SpeechRecognition ?? browser.webkitSpeechRecognition;
@@ -144,7 +145,7 @@ export function renderPractice(container: HTMLElement, api: AtlasApi, languageId
     const mode = selectedMode();
     const recordingActive = browserActive || recording?.state === "recording";
     submit.disabled = closed || busy || completed || !canSubmitTranscript(transcript.value, session, consentInput.checked) || (mode === "speech" && !originalTranscript) || Boolean(recordingActive) || transcribing;
-    speakPrompt.disabled = !session || !("speechSynthesis" in window) || Boolean(recordingActive);
+    speakPrompt.disabled = closed || busy || !session || !("speechSynthesis" in window) || Boolean(recordingActive);
     record.disabled = closed || busy || completed || !session || transcribing || (mode === "browser_speech" ? !Recognition : !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined");
     start.disabled = busy || Boolean(recordingActive) || transcribing;
     modeGroup.disabled = busy || completed || Boolean(recordingActive) || transcribing;
@@ -182,6 +183,7 @@ export function renderPractice(container: HTMLElement, api: AtlasApi, languageId
       updateSubmit();
     } catch (error) {
       status.textContent = error instanceof Error ? error.message : "Could not start a session.";
+      if (completed) showNext(next, true);
     } finally {
       busy = false;
       updateSubmit();
